@@ -12,7 +12,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Test des 6 clés API
+      - name: Test détaillé des clés API
         env:
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
@@ -24,7 +24,7 @@ jobs:
           node -e '
           const list = [
             ["Groq", process.env.GROQ_API_KEY, "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile"],
-            ["Cerebras", process.env.CEREBRAS_API_KEY, "https://api.cerebras.ai/v1/chat/completions", "llama3.1-8b"],
+            ["Cerebras", process.env.CEREBRAS_API_KEY, "https://api.cerebras.ai/v1/chat/completions", "llama-3.3-70b"],
             ["DeepSeek", process.env.DEEPSEEK_API_KEY, "https://api.deepseek.com/chat/completions", "deepseek-chat"],
             ["Mistral", process.env.MISTRAL_API_KEY, "https://api.mistral.ai/v1/chat/completions", "mistral-small-latest"],
             ["OpenAI", process.env.OPENAI_API_KEY, "https://api.openai.com/v1/chat/completions", "gpt-4o-mini"]
@@ -37,7 +37,8 @@ jobs:
                 headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
                 body: JSON.stringify({ model, messages: [{ role: "user", content: "OK" }], max_tokens: 5 })
               });
-              console.log((r.ok ? "✅ " : "❌ ") + name + " -> HTTP " + r.status);
+              const txt = await r.text();
+              console.log((r.ok ? "✅ " : "❌ ") + name + " (" + r.status + "): " + txt.slice(0, 180));
             }
             const gKey = process.env.GEMINI_API_KEY;
             if (!gKey) { console.log("⚠️ Gemini: ABSENT"); return; }
@@ -46,6 +47,7 @@ jobs:
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ contents: [{ parts: [{ text: "OK" }] }] })
             });
-            console.log((gr.ok ? "✅ " : "❌ ") + "Gemini -> HTTP " + gr.status);
+            const gTxt = await gr.text();
+            console.log((gr.ok ? "✅ " : "❌ ") + "Gemini (" + gr.status + "): " + gTxt.slice(0, 180));
           })();
           '
