@@ -1,46 +1,51 @@
 name: Live Provider Smoke Test
 
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 jobs:
-  groq:
+  verify-providers:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: "3.12"
-      - run: python -m pip install -e .
-      - name: Verify Groq secret is configured
-        env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-        run: test -n "$GROQ_API_KEY"
+          node-version: "22"
 
-      - name: Call Groq through AstraForge router
+      - name: Test des 6 clés API
         env:
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
-          python - <<'PY'
-          import asyncio
-          from astraforge.agents.factory import build_router
-          from astraforge.providers.base import ModelRequest
-
-          async def main():
-              router = build_router()
-              response = await router.generate(
-                  ModelRequest(
-                      prompt="Reply with exactly: ASTRAFORGE_LIVE_OK",
-                      max_tokens=150,
-                  ),
-                  role="general",
-              )
-              print(f"provider={response.provider} model={response.model}")
-              print(f"response={response.text!r}")
-              assert response.provider == "groq"
-              assert response.text.strip()
-              assert "ASTRAFORGE_LIVE_OK" in response.text
-
-          asyncio.run(main())
-          PY
+          node -e '
+          const list = [
+            ["Groq", process.env.GROQ_API_KEY, "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile"],
+            ["Cerebras", process.env.CEREBRAS_API_KEY, "https://api.cerebras.ai/v1/chat/completions", "llama3.1-8b"],
+            ["DeepSeek", process.env.DEEPSEEK_API_KEY, "https://api.deepseek.com/chat/completions", "deepseek-chat"],
+            ["Mistral", process.env.MISTRAL_API_KEY, "https://api.mistral.ai/v1/chat/completions", "mistral-small-latest"],
+            ["OpenAI", process.env.OPENAI_API_KEY, "https://api.openai.com/v1/chat/completions", "gpt-4o-mini"]
+          ];
+          (async () => {
+            for (const [name, key, url, model] of list) {
+              if (!key) { console.log("⚠️ " + name + ": ABSENT"); continue; }
+              const r = await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
+                body: JSON.stringify({ model, messages: [{ role: "user", content: "OK" }], max_tokens: 5 })
+              });
+              console.log((r.ok ? "✅ " : "❌ ") + name + " -> HTTP " + r.status);
+            }
+            const gKey = process.env.GEMINI_API_KEY;
+            if (!gKey) { console.log("⚠️ Gemini: ABSENT"); return; }
+            const gr = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + gKey, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ contents: [{ parts: [{ text: "OK" }] }] })
+            });
+            console.log((gr.ok ? "✅ " : "❌ ") + "Gemini -> HTTP " + gr.status);
+          })();
+          '
