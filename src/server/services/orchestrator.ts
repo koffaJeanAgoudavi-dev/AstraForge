@@ -57,7 +57,7 @@ export class BuildOrchestrator {
     const apiKey = process.env.GROQ_API_KEY;
     if (!apiKey) return null;
     try {
-      const model = process.env.GROQ_DEFAULT_MODEL || 'openai/gpt-oss-120b';
+      const model = process.env.GROQ_DEFAULT_MODEL || 'qwen/qwen3.8-27b';
       const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: {
@@ -403,7 +403,7 @@ Détaille l'arborescence des composants, les états React nécessaires et le des
       `[Architect • gemini-3.8-flash] Spécification ARCHITECTURE.md validée (${archDoc.length} octets). Transmission au Développeur.`
     );
 
-    // STAGE 2: DEVELOPER (openai/gpt-oss-120b)
+    // STAGE 2: DEVELOPER (qwen/qwen3.8-27b)
     await ProjectDatabaseService.updateRun(runId, { stage: 'developer' });
 
     await this.logAndBroadcast(
@@ -412,7 +412,7 @@ Détaille l'arborescence des composants, les états React nécessaires et le des
       'developer',
       'running',
       'stage_change',
-      `[Developer • openai/gpt-oss-120b] Génération du code React 19 / TypeScript (src/App.tsx) à partir de l'architecture...`
+      `[Developer • qwen/qwen3.8-27b] Génération du code React 19 / TypeScript (src/App.tsx) à partir de l'architecture...`
     );
 
     if (!hasLiveAiKeys) await sleep(700);
@@ -439,7 +439,7 @@ ${archDoc}`;
         'developer',
         'running',
         'log',
-        `[Developer • openai/gpt-oss-120b] Première version générée (${draftCode.length} octets). Envoi à l'Auditeur pour revue croisée.`
+        `[Developer • qwen/qwen3.8-27b] Première version générée (${draftCode.length} octets). Envoi à l'Auditeur pour revue croisée.`
       );
     } else {
       draftCode = this.buildDefaultReactCode(project);
@@ -449,7 +449,7 @@ ${archDoc}`;
         'developer',
         'running',
         'log',
-        `[Developer • openai/gpt-oss-120b] Composant src/App.tsx synthétisé (${draftCode.length} octets). Transmission à l'Auditeur.`
+        `[Developer • qwen/qwen3.8-27b] Composant src/App.tsx synthétisé (${draftCode.length} octets). Transmission à l'Auditeur.`
       );
     }
 
@@ -545,7 +545,7 @@ ${draftCode}`;
         duration_ms: 42,
       },
       {
-        suite: 'Développeur (openai/gpt-oss-120b)',
+        suite: 'Développeur (qwen/qwen3.8-27b)',
         name: 'Synthèse modulaire React 19 & Tailwind CSS (src/App.tsx)',
         status: 'passed',
         duration_ms: 68,

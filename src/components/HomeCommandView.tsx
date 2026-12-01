@@ -303,7 +303,7 @@ export const HomeCommandView: React.FC<HomeCommandViewProps> = ({
                 </span>
                 <ArrowRight className="w-3 h-3 text-[#5a5a56]" />
                 <span>
-                  Développeur (<code className="font-mono text-[10px] text-[#cfcfc9]">openai/gpt-oss-120b</code>)
+                  Développeur (<code className="font-mono text-[10px] text-[#cfcfc9]">qwen/qwen3.8-27b</code>)
                 </span>
                 <ArrowRight className="w-3 h-3 text-[#5a5a56]" />
                 <span>
@@ -325,7 +325,7 @@ export const HomeCommandView: React.FC<HomeCommandViewProps> = ({
 
           {/* Mobile Pipeline Indicator */}
           <div className="sm:hidden px-4 py-2 bg-[#161615] border-t border-[#2e2e2d] text-[10px] text-[#8e8e89] font-mono leading-relaxed">
-            Architecte (gemini-3.8-flash) → Développeur (openai/gpt-oss-120b) → Auditeur (gemini-3.8-flash)
+            Architecte (gemini-3.8-flash) → Développeur (qwen/qwen3.8-27b) → Auditeur (gemini-3.8-flash)
           </div>
         </div>
 
