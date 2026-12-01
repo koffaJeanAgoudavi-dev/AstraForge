@@ -1,8 +1,82 @@
 import { desc, eq, and, gt } from 'drizzle-orm';
-import { db } from '../../db/index.ts';
+import {
+  db,
+  getMemoryStore,
+  isUsingMemoryFallback,
+  markPostgresUnavailable,
+} from '../../db/index.ts';
 import { projects, runs, events, projectFiles, testReports } from '../../db/schema.ts';
 
+function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 export class ProjectDatabaseService {
+  /**
+   * Execute a PostgreSQL operation when configured; automatically fall back to
+   * the in-memory store if DATABASE_URL / SQL_* is absent or if the query fails.
+   */
+  private static async withFallback<T>(
+    pgFn: (database: NonNullable<typeof db>) => Promise<T>,
+    memFn: () => T | Promise<T>
+  ): Promise<T> {
+    if (!isUsingMemoryFallback() && db) {
+      try {
+        return await pgFn(db);
+      } catch (err) {
+        markPostgresUnavailable(err);
+      }
+    }
+    return await memFn();
+  }
+
+  /**
+   * List all projects sorted chronologically (most recent first)
+   */
+  static async listProjects(limit = 50) {
+    return this.withFallback(
+      async (database) => {
+        const rows = await database
+          .select()
+          .from(projects)
+          .orderBy(desc(projects.updatedAt))
+          .limit(limit);
+
+        return rows.map((p) => ({
+          id: p.id,
+          name: p.name,
+          description: p.description,
+          requirements: safeParseJson<string[]>(p.requirements, []),
+          status: p.status,
+          type: p.type || 'web',
+          created_at: p.createdAt?.toISOString() || new Date().toISOString(),
+          updated_at: p.updatedAt?.toISOString() || new Date().toISOString(),
+        }));
+      },
+      () => {
+        const store = getMemoryStore();
+        return Array.from(store.projects.values())
+          .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())
+          .slice(0, limit)
+          .map((p) => ({
+            id: p.id,
+            name: p.name,
+            description: p.description,
+            requirements: safeParseJson<string[]>(p.requirements, []),
+            status: p.status,
+            type: p.type || 'web',
+            created_at: p.createdAt.toISOString(),
+            updated_at: p.updatedAt.toISOString(),
+          }));
+      }
+    );
+  }
+
   /**
    * Create or update project spec
    */
@@ -16,172 +90,442 @@ export class ProjectDatabaseService {
     userId?: number;
   }) {
     const requirementsJson = JSON.stringify(data.requirements || []);
-    const existing = await db
-      .select()
-      .from(projects)
-      .where(eq(projects.id, data.id))
-      .limit(1);
+    const now = new Date();
 
-    if (existing.length > 0) {
-      const [updated] = await db
-        .update(projects)
-        .set({
+    // Always mirror into memory store as well so seamless mid-session fallback preserves state
+    const mirrorProjectToMemory = () => {
+      const store = getMemoryStore();
+      const existingMem = store.projects.get(data.id);
+      if (existingMem) {
+        const updated = {
+          ...existingMem,
           name: data.name,
           description: data.description,
           requirements: requirementsJson,
-          status: data.status || existing[0].status,
-          type: data.type || existing[0].type,
-          updatedAt: new Date(),
-        })
-        .where(eq(projects.id, data.id))
-        .returning();
-      return {
-        ...updated,
-        requirements: JSON.parse(updated.requirements),
-      };
-    }
-
-    const [created] = await db
-      .insert(projects)
-      .values({
+          status: data.status || existingMem.status,
+          type: data.type || existingMem.type,
+          updatedAt: now,
+        };
+        store.projects.set(data.id, updated);
+        return {
+          ...updated,
+          requirements: safeParseJson<string[]>(updated.requirements, []),
+        };
+      }
+      const created = {
         id: data.id,
+        userId: data.userId ?? null,
         name: data.name,
         description: data.description,
         requirements: requirementsJson,
         status: data.status || 'created',
         type: data.type || 'web',
-        userId: data.userId || null,
-      })
-      .returning();
-
-    return {
-      ...created,
-      requirements: JSON.parse(created.requirements),
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.projects.set(data.id, created);
+      return {
+        ...created,
+        requirements: safeParseJson<string[]>(created.requirements, []),
+      };
     };
+
+    return this.withFallback(
+      async (database) => {
+        mirrorProjectToMemory();
+        const existing = await database
+          .select()
+          .from(projects)
+          .where(eq(projects.id, data.id))
+          .limit(1);
+
+        if (existing.length > 0) {
+          const [updated] = await database
+            .update(projects)
+            .set({
+              name: data.name,
+              description: data.description,
+              requirements: requirementsJson,
+              status: data.status || existing[0].status,
+              type: data.type || existing[0].type,
+              updatedAt: now,
+            })
+            .where(eq(projects.id, data.id))
+            .returning();
+          return {
+            ...updated,
+            requirements: safeParseJson<string[]>(updated.requirements, []),
+          };
+        }
+
+        const [created] = await database
+          .insert(projects)
+          .values({
+            id: data.id,
+            name: data.name,
+            description: data.description,
+            requirements: requirementsJson,
+            status: data.status || 'created',
+            type: data.type || 'web',
+            userId: data.userId || null,
+          })
+          .returning();
+
+        return {
+          ...created,
+          requirements: safeParseJson<string[]>(created.requirements, []),
+        };
+      },
+      mirrorProjectToMemory
+    );
+  }
+
+  /**
+   * Update project status
+   */
+  static async updateProjectStatus(projectId: string, status: string) {
+    const now = new Date();
+    const updateMem = () => {
+      const store = getMemoryStore();
+      const proj = store.projects.get(projectId);
+      if (proj) {
+        proj.status = status;
+        proj.updatedAt = now;
+      }
+      return proj || null;
+    };
+
+    return this.withFallback(
+      async (database) => {
+        updateMem();
+        const [updated] = await database
+          .update(projects)
+          .set({ status, updatedAt: now })
+          .where(eq(projects.id, projectId))
+          .returning();
+        return updated || null;
+      },
+      updateMem
+    );
   }
 
   /**
    * Get project by ID and latest run
    */
   static async getProjectWithLatestRun(projectId: string) {
-    const projectList = await db
-      .select()
-      .from(projects)
-      .where(eq(projects.id, projectId))
-      .limit(1);
+    return this.withFallback(
+      async (database) => {
+        const projectList = await database
+          .select()
+          .from(projects)
+          .where(eq(projects.id, projectId))
+          .limit(1);
 
-    if (projectList.length === 0) {
-      return null;
-    }
+        if (projectList.length === 0) {
+          return null;
+        }
 
-    const proj = projectList[0];
-    const latestRuns = await db
-      .select()
-      .from(runs)
-      .where(eq(runs.projectId, projectId))
-      .orderBy(desc(runs.id))
-      .limit(1);
+        const proj = projectList[0];
+        const latestRuns = await database
+          .select()
+          .from(runs)
+          .where(eq(runs.projectId, projectId))
+          .orderBy(desc(runs.id))
+          .limit(1);
 
-    const latestRun = latestRuns[0] || null;
+        const latestRun = latestRuns[0] || null;
 
-    return {
-      project: {
-        id: proj.id,
-        name: proj.name,
-        description: proj.description,
-        requirements: JSON.parse(proj.requirements || '[]'),
-        status: proj.status,
-        created_at: proj.createdAt?.toISOString() || new Date().toISOString(),
+        return {
+          project: {
+            id: proj.id,
+            name: proj.name,
+            description: proj.description,
+            requirements: safeParseJson<string[]>(proj.requirements, []),
+            status: proj.status,
+            type: proj.type || 'web',
+            created_at: proj.createdAt?.toISOString() || new Date().toISOString(),
+          },
+          latest_run: latestRun
+            ? {
+                id: latestRun.id,
+                project_id: latestRun.projectId,
+                stage: latestRun.stage,
+                status: latestRun.status,
+                attempts: latestRun.attempts,
+                error: latestRun.error,
+                updated_at: latestRun.updatedAt?.toISOString() || new Date().toISOString(),
+                started_at: latestRun.startedAt?.toISOString() || null,
+                cancel_requested: latestRun.cancelRequested,
+                publish: latestRun.publish,
+                deploy: latestRun.deploy,
+              }
+            : null,
+        };
       },
-      latest_run: latestRun
-        ? {
-            id: latestRun.id,
-            project_id: latestRun.projectId,
-            stage: latestRun.stage,
-            status: latestRun.status,
-            attempts: latestRun.attempts,
-            error: latestRun.error,
-            updated_at: latestRun.updatedAt?.toISOString() || new Date().toISOString(),
-            started_at: latestRun.startedAt?.toISOString() || null,
-            cancel_requested: latestRun.cancelRequested,
-            publish: latestRun.publish,
-            deploy: latestRun.deploy,
-          }
-        : null,
-    };
+      () => {
+        const store = getMemoryStore();
+        const proj = store.projects.get(projectId);
+        if (!proj) {
+          return null;
+        }
+
+        const projRuns = Array.from(store.runs.values())
+          .filter((r) => r.projectId === projectId)
+          .sort((a, b) => b.id - a.id);
+
+        const latestRun = projRuns[0] || null;
+
+        return {
+          project: {
+            id: proj.id,
+            name: proj.name,
+            description: proj.description,
+            requirements: safeParseJson<string[]>(proj.requirements, []),
+            status: proj.status,
+            type: proj.type || 'web',
+            created_at: proj.createdAt.toISOString(),
+          },
+          latest_run: latestRun
+            ? {
+                id: latestRun.id,
+                project_id: latestRun.projectId,
+                stage: latestRun.stage,
+                status: latestRun.status,
+                attempts: latestRun.attempts,
+                error: latestRun.error,
+                updated_at: latestRun.updatedAt.toISOString(),
+                started_at: latestRun.startedAt.toISOString(),
+                cancel_requested: latestRun.cancelRequested,
+                publish: latestRun.publish,
+                deploy: latestRun.deploy,
+              }
+            : null,
+        };
+      }
+    );
   }
 
   /**
    * List runs for a project
    */
   static async listRuns(projectId: string, limit = 50) {
-    const rows = await db
-      .select()
-      .from(runs)
-      .where(eq(runs.projectId, projectId))
-      .orderBy(desc(runs.id))
-      .limit(limit);
+    return this.withFallback(
+      async (database) => {
+        const rows = await database
+          .select()
+          .from(runs)
+          .where(eq(runs.projectId, projectId))
+          .orderBy(desc(runs.id))
+          .limit(limit);
 
-    return rows.map((r) => ({
-      id: r.id,
-      project_id: r.projectId,
-      stage: r.stage,
-      status: r.status,
-      attempts: r.attempts,
-      error: r.error,
-      updated_at: r.updatedAt?.toISOString() || new Date().toISOString(),
-      started_at: r.startedAt?.toISOString() || null,
-      cancel_requested: r.cancelRequested,
-      publish: r.publish,
-      deploy: r.deploy,
-    }));
+        return rows.map((r) => ({
+          id: r.id,
+          project_id: r.projectId,
+          stage: r.stage,
+          status: r.status,
+          attempts: r.attempts,
+          error: r.error,
+          updated_at: r.updatedAt?.toISOString() || new Date().toISOString(),
+          started_at: r.startedAt?.toISOString() || null,
+          cancel_requested: r.cancelRequested,
+          publish: r.publish,
+          deploy: r.deploy,
+        }));
+      },
+      () => {
+        const store = getMemoryStore();
+        return Array.from(store.runs.values())
+          .filter((r) => r.projectId === projectId)
+          .sort((a, b) => b.id - a.id)
+          .slice(0, limit)
+          .map((r) => ({
+            id: r.id,
+            project_id: r.projectId,
+            stage: r.stage,
+            status: r.status,
+            attempts: r.attempts,
+            error: r.error,
+            updated_at: r.updatedAt.toISOString(),
+            started_at: r.startedAt.toISOString(),
+            cancel_requested: r.cancelRequested,
+            publish: r.publish,
+            deploy: r.deploy,
+          }));
+      }
+    );
   }
 
   /**
    * Create a new run
    */
   static async createRun(projectId: string, publish = false, deploy = false) {
-    const [run] = await db
-      .insert(runs)
-      .values({
+    const now = new Date();
+
+    const createMemRun = (forcedId?: number) => {
+      const store = getMemoryStore();
+      const id = forcedId ?? store.counters.runId++;
+      if (forcedId !== undefined && forcedId >= store.counters.runId) {
+        store.counters.runId = forcedId + 1;
+      }
+      const run = {
+        id,
         projectId,
         stage: 'architect',
         status: 'queued',
         attempts: 1,
+        error: null,
+        cancelRequested: false,
         publish,
         deploy,
-        cancelRequested: false,
-      })
-      .returning();
+        startedAt: now,
+        updatedAt: now,
+      };
+      store.runs.set(id, run);
+      const proj = store.projects.get(projectId);
+      if (proj) {
+        proj.status = 'building';
+        proj.updatedAt = now;
+      }
+      return run;
+    };
 
-    await db
-      .update(projects)
-      .set({ status: 'building', updatedAt: new Date() })
-      .where(eq(projects.id, projectId));
+    return this.withFallback(
+      async (database) => {
+        const [run] = await database
+          .insert(runs)
+          .values({
+            projectId,
+            stage: 'architect',
+            status: 'queued',
+            attempts: 1,
+            publish,
+            deploy,
+            cancelRequested: false,
+          })
+          .returning();
 
-    return run;
+        await database
+          .update(projects)
+          .set({ status: 'building', updatedAt: now })
+          .where(eq(projects.id, projectId));
+
+        createMemRun(run.id);
+        return run;
+      },
+      () => createMemRun()
+    );
+  }
+
+  /**
+   * Update an existing run (stage, status, error, etc.)
+   */
+  static async updateRun(
+    runId: number,
+    patch: {
+      stage?: string;
+      status?: string;
+      error?: string | null;
+      attempts?: number;
+      cancelRequested?: boolean;
+    }
+  ) {
+    const now = new Date();
+    const updateMem = () => {
+      const store = getMemoryStore();
+      const existing = store.runs.get(runId);
+      if (!existing) return null;
+      if (patch.stage !== undefined) existing.stage = patch.stage;
+      if (patch.status !== undefined) existing.status = patch.status;
+      if (patch.error !== undefined) existing.error = patch.error;
+      if (patch.attempts !== undefined) existing.attempts = patch.attempts;
+      if (patch.cancelRequested !== undefined) existing.cancelRequested = patch.cancelRequested;
+      existing.updatedAt = now;
+      return existing;
+    };
+
+    return this.withFallback(
+      async (database) => {
+        updateMem();
+        const [updated] = await database
+          .update(runs)
+          .set({
+            ...(patch.stage !== undefined ? { stage: patch.stage } : {}),
+            ...(patch.status !== undefined ? { status: patch.status } : {}),
+            ...(patch.error !== undefined ? { error: patch.error } : {}),
+            ...(patch.attempts !== undefined ? { attempts: patch.attempts } : {}),
+            ...(patch.cancelRequested !== undefined ? { cancelRequested: patch.cancelRequested } : {}),
+            updatedAt: now,
+          })
+          .where(eq(runs.id, runId))
+          .returning();
+        return updated || null;
+      },
+      updateMem
+    );
+  }
+
+  /**
+   * Check whether a run has a pending cancellation request
+   */
+  static async isRunCancelled(runId: number): Promise<boolean> {
+    return this.withFallback(
+      async (database) => {
+        const currentRun = await database
+          .select({ cancelRequested: runs.cancelRequested })
+          .from(runs)
+          .where(eq(runs.id, runId))
+          .limit(1);
+        return Boolean(currentRun[0]?.cancelRequested);
+      },
+      () => {
+        const store = getMemoryStore();
+        return Boolean(store.runs.get(runId)?.cancelRequested);
+      }
+    );
   }
 
   /**
    * Request run cancellation
    */
   static async cancelRun(projectId: string, runId: number) {
-    const [run] = await db
-      .update(runs)
-      .set({
-        cancelRequested: true,
-        status: 'cancelled',
-        updatedAt: new Date(),
-      })
-      .where(and(eq(runs.id, runId), eq(runs.projectId, projectId)))
-      .returning();
+    const now = new Date();
+    const cancelMem = () => {
+      const store = getMemoryStore();
+      const run = store.runs.get(runId);
+      if (!run || run.projectId !== projectId) return null;
+      run.cancelRequested = true;
+      run.status = 'cancelled';
+      run.updatedAt = now;
+      const proj = store.projects.get(projectId);
+      if (proj) {
+        proj.status = 'cancelled';
+        proj.updatedAt = now;
+      }
+      return run;
+    };
 
-    await db
-      .update(projects)
-      .set({ status: 'created', updatedAt: new Date() })
-      .where(eq(projects.id, projectId));
+    return this.withFallback(
+      async (database) => {
+        cancelMem();
+        const [run] = await database
+          .update(runs)
+          .set({
+            cancelRequested: true,
+            status: 'cancelled',
+            updatedAt: now,
+          })
+          .where(and(eq(runs.id, runId), eq(runs.projectId, projectId)))
+          .returning();
 
-    return run;
+        await database
+          .update(projects)
+          .set({ status: 'cancelled', updatedAt: now })
+          .where(eq(projects.id, projectId));
+
+        return run || null;
+      },
+      cancelMem
+    );
   }
 
   /**
@@ -196,119 +540,234 @@ export class ProjectDatabaseService {
     message: string;
     metadata?: any;
   }) {
-    const [ev] = await db
-      .insert(events)
-      .values({
+    const now = new Date();
+    const metadataStr = data.metadata ? JSON.stringify(data.metadata) : null;
+
+    const addMemEvent = (forcedId?: number) => {
+      const store = getMemoryStore();
+      const id = forcedId ?? store.counters.eventId++;
+      if (forcedId !== undefined && forcedId >= store.counters.eventId) {
+        store.counters.eventId = forcedId + 1;
+      }
+      const ev = {
+        id,
         projectId: data.projectId,
         runId: data.runId,
         type: data.type,
         stage: data.stage,
         status: data.status,
         message: data.message,
-        metadata: data.metadata ? JSON.stringify(data.metadata) : null,
-      })
-      .returning();
-
-    return {
-      id: ev.id,
-      type: ev.type,
-      project_id: ev.projectId,
-      run_id: ev.runId,
-      timestamp: ev.createdAt?.toISOString() || new Date().toISOString(),
-      stage: ev.stage,
-      status: ev.status,
-      message: ev.message,
-      metadata: ev.metadata ? JSON.parse(ev.metadata) : undefined,
+        metadata: metadataStr,
+        createdAt: now,
+      };
+      store.events.push(ev);
+      return {
+        id: ev.id,
+        type: ev.type,
+        project_id: ev.projectId,
+        run_id: ev.runId as number | null,
+        timestamp: ev.createdAt.toISOString(),
+        stage: ev.stage,
+        status: ev.status,
+        message: ev.message as string | null,
+        metadata: data.metadata as Record<string, any> | undefined,
+      };
     };
+
+    return this.withFallback(
+      async (database) => {
+        const [ev] = await database
+          .insert(events)
+          .values({
+            projectId: data.projectId,
+            runId: data.runId,
+            type: data.type,
+            stage: data.stage,
+            status: data.status,
+            message: data.message,
+            metadata: metadataStr,
+          })
+          .returning();
+
+        addMemEvent(ev.id);
+
+        return {
+          id: ev.id,
+          type: ev.type,
+          project_id: ev.projectId,
+          run_id: ev.runId,
+          timestamp: ev.createdAt?.toISOString() || now.toISOString(),
+          stage: ev.stage,
+          status: ev.status,
+          message: ev.message,
+          metadata: ev.metadata
+            ? safeParseJson<Record<string, any> | undefined>(ev.metadata, undefined)
+            : undefined,
+        };
+      },
+      () => addMemEvent()
+    );
   }
 
   /**
    * Get events after an ID
    */
   static async getEvents(projectId: string, afterId = 0) {
-    const condition =
-      afterId > 0
-        ? and(eq(events.projectId, projectId), gt(events.id, afterId))
-        : eq(events.projectId, projectId);
+    return this.withFallback(
+      async (database) => {
+        const condition =
+          afterId > 0
+            ? and(eq(events.projectId, projectId), gt(events.id, afterId))
+            : eq(events.projectId, projectId);
 
-    const rows = await db
-      .select()
-      .from(events)
-      .where(condition)
-      .orderBy(events.id)
-      .limit(100);
+        const rows = await database
+          .select()
+          .from(events)
+          .where(condition)
+          .orderBy(events.id)
+          .limit(100);
 
-    return rows.map((ev) => ({
-      id: ev.id,
-      type: ev.type,
-      project_id: ev.projectId,
-      run_id: ev.runId,
-      timestamp: ev.createdAt?.toISOString() || new Date().toISOString(),
-      stage: ev.stage,
-      status: ev.status,
-      message: ev.message,
-      metadata: ev.metadata ? JSON.parse(ev.metadata) : undefined,
-    }));
+        return rows.map((ev) => ({
+          id: ev.id,
+          type: ev.type,
+          project_id: ev.projectId,
+          run_id: ev.runId,
+          timestamp: ev.createdAt?.toISOString() || new Date().toISOString(),
+          stage: ev.stage,
+          status: ev.status,
+          message: ev.message,
+          metadata: ev.metadata ? safeParseJson(ev.metadata, undefined) : undefined,
+        }));
+      },
+      () => {
+        const store = getMemoryStore();
+        return store.events
+          .filter((ev) => ev.projectId === projectId && ev.id > afterId)
+          .sort((a, b) => a.id - b.id)
+          .slice(0, 100)
+          .map((ev) => ({
+            id: ev.id,
+            type: ev.type,
+            project_id: ev.projectId,
+            run_id: ev.runId,
+            timestamp: ev.createdAt.toISOString(),
+            stage: ev.stage,
+            status: ev.status,
+            message: ev.message,
+            metadata: ev.metadata ? safeParseJson(ev.metadata, undefined) : undefined,
+          }));
+      }
+    );
   }
 
   /**
    * Save or update project files
    */
   static async saveProjectFile(projectId: string, path: string, content: string) {
-    const existing = await db
-      .select()
-      .from(projectFiles)
-      .where(and(eq(projectFiles.projectId, projectId), eq(projectFiles.path, path)))
-      .limit(1);
-
-    if (existing.length > 0) {
-      const [updated] = await db
-        .update(projectFiles)
-        .set({ content, updatedAt: new Date() })
-        .where(eq(projectFiles.id, existing[0].id))
-        .returning();
-      return updated;
-    }
-
-    const [created] = await db
-      .insert(projectFiles)
-      .values({
+    const now = new Date();
+    const saveMemFile = () => {
+      const store = getMemoryStore();
+      const existing = store.projectFiles.find(
+        (f) => f.projectId === projectId && f.path === path
+      );
+      if (existing) {
+        existing.content = content;
+        existing.updatedAt = now;
+        return existing;
+      }
+      const created = {
+        id: store.counters.fileId++,
         projectId,
         path,
         content,
-      })
-      .returning();
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.projectFiles.push(created);
+      return created;
+    };
 
-    return created;
+    return this.withFallback(
+      async (database) => {
+        saveMemFile();
+        const existing = await database
+          .select()
+          .from(projectFiles)
+          .where(and(eq(projectFiles.projectId, projectId), eq(projectFiles.path, path)))
+          .limit(1);
+
+        if (existing.length > 0) {
+          const [updated] = await database
+            .update(projectFiles)
+            .set({ content, updatedAt: now })
+            .where(eq(projectFiles.id, existing[0].id))
+            .returning();
+          return updated;
+        }
+
+        const [created] = await database
+          .insert(projectFiles)
+          .values({
+            projectId,
+            path,
+            content,
+          })
+          .returning();
+
+        return created;
+      },
+      saveMemFile
+    );
   }
 
   /**
    * List files for a project
    */
   static async getFiles(projectId: string) {
-    const rows = await db
-      .select({ path: projectFiles.path })
-      .from(projectFiles)
-      .where(eq(projectFiles.projectId, projectId));
+    return this.withFallback(
+      async (database) => {
+        const rows = await database
+          .select({ path: projectFiles.path })
+          .from(projectFiles)
+          .where(eq(projectFiles.projectId, projectId));
 
-    return rows.map((r) => r.path);
+        return rows.map((r) => r.path);
+      },
+      () => {
+        const store = getMemoryStore();
+        return store.projectFiles
+          .filter((f) => f.projectId === projectId)
+          .map((f) => f.path);
+      }
+    );
   }
 
   /**
    * Get specific file content
    */
   static async getFileContent(projectId: string, filePath: string) {
-    const rows = await db
-      .select()
-      .from(projectFiles)
-      .where(and(eq(projectFiles.projectId, projectId), eq(projectFiles.path, filePath)))
-      .limit(1);
+    return this.withFallback(
+      async (database) => {
+        const rows = await database
+          .select()
+          .from(projectFiles)
+          .where(and(eq(projectFiles.projectId, projectId), eq(projectFiles.path, filePath)))
+          .limit(1);
 
-    if (rows.length === 0) {
-      return null;
-    }
+        if (rows.length === 0) {
+          return null;
+        }
 
-    return rows[0].content;
+        return rows[0].content;
+      },
+      () => {
+        const store = getMemoryStore();
+        const found = store.projectFiles.find(
+          (f) => f.projectId === projectId && f.path === filePath
+        );
+        return found ? found.content : null;
+      }
+    );
   }
 
   /**
@@ -322,51 +781,105 @@ export class ProjectDatabaseService {
     reviewerFindings: string[];
     repairs?: any[];
   }) {
-    const [report] = await db
-      .insert(testReports)
-      .values({
+    const now = new Date();
+    const saveMemReport = () => {
+      const store = getMemoryStore();
+      const created = {
+        id: store.counters.reportId++,
         projectId: data.projectId,
         runId: data.runId,
         testsJson: JSON.stringify(data.tests),
         testerFindings: JSON.stringify(data.testerFindings),
         reviewerFindings: JSON.stringify(data.reviewerFindings),
         repairsJson: JSON.stringify(data.repairs || []),
-      })
-      .returning();
+        createdAt: now,
+      };
+      store.testReports.push(created);
+      return created;
+    };
 
-    return report;
+    return this.withFallback(
+      async (database) => {
+        saveMemReport();
+        const [report] = await database
+          .insert(testReports)
+          .values({
+            projectId: data.projectId,
+            runId: data.runId,
+            testsJson: JSON.stringify(data.tests),
+            testerFindings: JSON.stringify(data.testerFindings),
+            reviewerFindings: JSON.stringify(data.reviewerFindings),
+            repairsJson: JSON.stringify(data.repairs || []),
+          })
+          .returning();
+
+        return report;
+      },
+      saveMemReport
+    );
   }
 
   /**
    * Get tests report for project
    */
   static async getTests(projectId: string) {
-    const rows = await db
-      .select()
-      .from(testReports)
-      .where(eq(testReports.projectId, projectId))
-      .orderBy(desc(testReports.id))
-      .limit(1);
+    return this.withFallback(
+      async (database) => {
+        const rows = await database
+          .select()
+          .from(testReports)
+          .where(eq(testReports.projectId, projectId))
+          .orderBy(desc(testReports.id))
+          .limit(1);
 
-    if (rows.length === 0) {
-      return {
-        project_id: projectId,
-        run_id: null,
-        tests: [],
-        tester_findings: [],
-        reviewer_findings: [],
-        repairs: [],
-      };
-    }
+        if (rows.length === 0) {
+          return {
+            project_id: projectId,
+            run_id: null,
+            tests: [],
+            tester_findings: [],
+            reviewer_findings: [],
+            repairs: [],
+          };
+        }
 
-    const r = rows[0];
-    return {
-      project_id: r.projectId,
-      run_id: r.runId,
-      tests: JSON.parse(r.testsJson || '[]'),
-      tester_findings: JSON.parse(r.testerFindings || '[]'),
-      reviewer_findings: JSON.parse(r.reviewerFindings || '[]'),
-      repairs: JSON.parse(r.repairsJson || '[]'),
-    };
+        const r = rows[0];
+        return {
+          project_id: r.projectId,
+          run_id: r.runId,
+          tests: safeParseJson<any[]>(r.testsJson, []),
+          tester_findings: safeParseJson<string[]>(r.testerFindings, []),
+          reviewer_findings: safeParseJson<string[]>(r.reviewerFindings, []),
+          repairs: safeParseJson<any[]>(r.repairsJson, []),
+        };
+      },
+      () => {
+        const store = getMemoryStore();
+        const reports = store.testReports
+          .filter((r) => r.projectId === projectId)
+          .sort((a, b) => b.id - a.id);
+
+        if (reports.length === 0) {
+          return {
+            project_id: projectId,
+            run_id: null,
+            tests: [],
+            tester_findings: [],
+            reviewer_findings: [],
+            repairs: [],
+          };
+        }
+
+        const r = reports[0];
+        return {
+          project_id: r.projectId,
+          run_id: r.runId,
+          tests: safeParseJson<any[]>(r.testsJson, []),
+          tester_findings: safeParseJson<string[]>(r.testerFindings, []),
+          reviewer_findings: safeParseJson<string[]>(r.reviewerFindings, []),
+          repairs: safeParseJson<any[]>(r.repairsJson, []),
+        };
+      }
+    );
   }
 }

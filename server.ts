@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocketServer } from 'ws';
 import { optionalAuth, AuthRequest } from './src/middleware/auth.ts';
+import { isUsingMemoryFallback } from './src/db/index.ts';
 import { ProjectDatabaseService } from './src/server/services/projectService.ts';
 import { BuildOrchestrator, wsClients } from './src/server/services/orchestrator.ts';
 
@@ -27,14 +28,26 @@ app.use('/api', optionalAuth);
 // -----------------------------------------------------------------------------
 
 // Health check
-app.get('/api/health', (req, res) => {
+app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     app: 'AstraForge',
-    version: '0.1.0',
-    database: 'postgresql',
+    version: '1.0.0',
+    database: isUsingMemoryFallback() ? 'in-memory' : 'postgresql',
     mode: 'fullstack-service',
   });
+});
+
+// List projects (chronological history)
+app.get('/api/projects', async (req, res) => {
+  try {
+    const limit = Number(req.query.limit) || 50;
+    const list = await ProjectDatabaseService.listProjects(limit);
+    res.json({ projects: list });
+  } catch (err: any) {
+    console.error('Failed to list projects:', err);
+    res.status(500).json({ error: err.message || 'Failed to list projects' });
+  }
 });
 
 // Create / update project
@@ -65,7 +78,7 @@ app.post('/api/projects', async (req, res) => {
 // Build project (upsert spec & start run)
 app.post('/api/projects/build', async (req, res) => {
   try {
-    const { id, name, description, requirements, status, type } = req.body;
+    const { id, name, description, requirements, type } = req.body;
     if (!id || !name) {
       return res.status(400).json({ error: 'id and name are required' });
     }
@@ -94,7 +107,7 @@ app.post('/api/projects/build', async (req, res) => {
       project_id: id,
       run_id: run.id,
       status: 'queued',
-      message: 'Build queued successfully in database orchestrator',
+      message: 'Build queued successfully in orchestrator',
     });
   } catch (err: any) {
     console.error('Failed to start build:', err);
@@ -179,6 +192,11 @@ app.post('/api/projects/:projectId/resume', async (req, res) => {
     const publish = req.query.publish === 'true';
     const deploy = req.query.deploy === 'true';
 
+    const projData = await ProjectDatabaseService.getProjectWithLatestRun(projectId);
+    if (!projData) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+
     const run = await ProjectDatabaseService.createRun(projectId, publish, deploy);
     BuildOrchestrator.startPipeline(projectId, run.id, { publish, deploy });
 
@@ -247,25 +265,44 @@ app.get('/api/projects/:projectId/events', async (req, res) => {
 const wss = new WebSocketServer({ noServer: true });
 
 server.on('upgrade', (request, socket, head) => {
-  const url = new URL(request.url || '', `http://${request.headers.host}`);
-  // Match /projects/:id/events or /api/projects/:id/events
-  const match = url.pathname.match(/^(?:\/api)?\/projects\/([^/]+)\/events/);
-  if (match) {
-    const projectId = decodeURIComponent(match[1]);
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      wss.emit('connection', ws, request, projectId);
-    });
-  } else {
+  try {
+    const url = new URL(request.url || '', `http://${request.headers.host || 'localhost'}`);
+    // Match /projects/:id/events or /api/projects/:id/events
+    const match = url.pathname.match(/^(?:\/api)?\/projects\/([^/]+)\/events/);
+    if (match) {
+      const projectId = decodeURIComponent(match[1]);
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request, projectId);
+      });
+      return;
+    }
+    // Let Vite HMR handle non-API upgrade requests in dev mode; only destroy unknown /api WS
+    if (url.pathname.startsWith('/api')) {
+      socket.destroy();
+    }
+  } catch {
     socket.destroy();
   }
 });
 
-wss.on('connection', (ws: any, request: any, projectId: string) => {
+wss.on('connection', async (ws: any, _request: any, projectId: string) => {
   if (!wsClients.has(projectId)) {
     wsClients.set(projectId, new Set());
   }
   const set = wsClients.get(projectId)!;
   set.add(ws);
+
+  // Replay any events already logged for this project so fast starts never miss events
+  try {
+    const bufferedEvents = await ProjectDatabaseService.getEvents(projectId, 0);
+    for (const ev of bufferedEvents) {
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify(ev));
+      }
+    }
+  } catch (err) {
+    console.warn(`Failed to replay events on WS connect for ${projectId}:`, err);
+  }
 
   ws.on('close', () => {
     set.delete(ws);
@@ -286,14 +323,20 @@ async function setupFrontend() {
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: {
+          server,
+        },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distPath, 'index.html'));
     });
   }
@@ -301,6 +344,10 @@ async function setupFrontend() {
 
 setupFrontend().then(() => {
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`[AstraForge Server] Listening on http://0.0.0.0:${PORT}`);
+    console.log(
+      `[AstraForge Server] Listening on http://0.0.0.0:${PORT} (DB: ${
+        isUsingMemoryFallback() ? 'in-memory fallback' : 'postgresql'
+      })`
+    );
   });
 });
