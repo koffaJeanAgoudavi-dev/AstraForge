@@ -53,6 +53,7 @@ export class ApiClient {
             return {
               isAvailable: true,
               url: this.baseUrl,
+              database: data.database,
               latencyMs,
             };
           }

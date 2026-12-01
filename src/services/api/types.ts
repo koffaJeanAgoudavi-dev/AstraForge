@@ -4,7 +4,9 @@ export interface BackendProjectSpec {
   description: string;
   requirements: string[];
   status: string;
+  type?: string;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface BackendRun {
@@ -63,6 +65,7 @@ export interface BackendBuildResponse {
 export interface BackendHealthStatus {
   isAvailable: boolean;
   url: string;
+  database?: string;
   error?: string;
   latencyMs?: number;
 }

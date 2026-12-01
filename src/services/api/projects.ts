@@ -11,6 +11,13 @@ import {
 
 export class ProjectsApi {
   /**
+   * List projects stored in backend
+   */
+  static async listProjects(limit = 50): Promise<{ projects: BackendProjectSpec[] }> {
+    return apiClient.request<{ projects: BackendProjectSpec[] }>(`/projects?limit=${limit}`);
+  }
+
+  /**
    * Save a project specification in FastAPI state_store
    */
   static async createProject(project: BackendProjectSpec): Promise<{ project: BackendProjectSpec }> {

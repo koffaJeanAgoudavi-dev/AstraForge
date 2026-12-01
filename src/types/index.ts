@@ -6,6 +6,7 @@ export type ProjectStatus =
   | 'building'
   | 'testing'
   | 'reviewing'
+  | 'ready'
   | 'completed'
   | 'failed'
   | 'cancelled';
@@ -18,9 +19,10 @@ export interface ProjectSpec {
   status: ProjectStatus;
   type: ProjectType;
   createdAt: string;
+  updatedAt?: string;
 }
 
-export type AgentRole = 'architect' | 'developer' | 'tester' | 'reviewer';
+export type AgentRole = 'architect' | 'developer' | 'auditor' | 'tester' | 'reviewer' | 'ready';
 
 export interface AgentStageInfo {
   id: number;
@@ -63,6 +65,12 @@ export interface TestResult {
   failedCount: number;
   durationMs: number;
   findings: string[];
+  suites?: Array<{
+    suite: string;
+    name: string;
+    status: string;
+    duration_ms?: number;
+  }>;
 }
 
 export interface ReviewFindings {
@@ -70,6 +78,7 @@ export interface ReviewFindings {
   score: number;
   findings: string[];
   repairsApplied: number;
+  repairs?: string[];
 }
 
 export interface DeploymentConfig {
