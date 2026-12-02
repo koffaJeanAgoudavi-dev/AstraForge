@@ -12,6 +12,7 @@
     "preview": "tsx server.ts"
   },
   "dependencies": {
+    "@e2b/code-interpreter": "^2.9.1",
     "@google/genai": "^2.31.0",
     "clsx": "^2.1.1",
     "dotenv": "^18.0.9",

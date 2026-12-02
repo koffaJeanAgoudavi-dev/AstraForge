@@ -19,6 +19,8 @@ import {
   Monitor,
   Smartphone,
   RotateCw,
+  Cloud,
+  Cpu,
 } from 'lucide-react';
 import {
   AgentStageInfo,
@@ -262,6 +264,25 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
     codeFiles[0] ||
     null;
 
+  // Determine verification mode & repair attempts from results or live logs
+  const e2bDetectedInLogs = logs.some(
+    (l) =>
+      l.text.includes('[E2B Sandbox]') ||
+      l.text.includes('E2B Cloud Sandbox')
+  ) && !logs.some((l) => l.text.includes('Bascule propre sur l\'Audit Statique IA'));
+
+  const verificationMode =
+    reviewerFindings?.verificationMode ||
+    testResult?.verificationMode ||
+    (e2bDetectedInLogs ? 'e2b-sandbox' : testResult || reviewerFindings ? 'static-ai' : null);
+
+  const repairAttemptsCount =
+    reviewerFindings?.repairAttempts ??
+    testResult?.repairAttempts ??
+    reviewerFindings?.repairs?.length ??
+    reviewerFindings?.repairsApplied ??
+    0;
+
   // Progress calculation across the 4 steps: Architect -> Developer -> Auditor -> Ready
   const completedStages = stages.filter((s) => s.status === 'done').length;
   const runningIndex = stages.findIndex((s) => s.status === 'running');
@@ -284,7 +305,7 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
       <div className="px-6 pt-5 pb-4 border-b border-[#2e2e2d] bg-[#181817]">
         <div className="flex flex-wrap items-start justify-between gap-4 mb-4">
           <div className="min-w-0">
-            <div className="flex items-center gap-2 text-[11px] text-[#8e8e89] mb-1">
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#8e8e89] mb-1">
               <span className="uppercase font-mono tracking-wider px-1.5 py-0.5 rounded bg-[#222221] border border-[#2e2e2d] text-[#b5b5b0]">
                 {projectType === 'app' ? 'API / Agent' : projectType === 'saas' ? 'SaaS' : 'Web App'}
               </span>
@@ -298,6 +319,23 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
                   ? 'Échec d’exécution'
                   : 'Session prête'}
               </span>
+
+              {verificationMode === 'e2b-sandbox' && (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-mono text-[10px]">
+                  <Cloud className="w-3 h-3 text-emerald-400" />
+                  <span>
+                    E2B Cloud Sandbox ({repairAttemptsCount}{' '}
+                    {repairAttemptsCount > 1 ? 'tentatives' : 'tentative'} de réparation)
+                  </span>
+                </span>
+              )}
+
+              {verificationMode === 'static-ai' && (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#232322] border border-[#363634] text-[#cfcfc9] font-mono text-[10px]">
+                  <Cpu className="w-3 h-3 text-amber-300" />
+                  <span>Audit Statique IA</span>
+                </span>
+              )}
             </div>
             <h1 className="font-editorial text-2xl sm:text-3xl text-[#f4f4f1] tracking-tight truncate">
               {projectName}
@@ -379,7 +417,7 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
                     <div className="min-w-0">
                       <div className="font-medium truncate">{stage.title}</div>
                       <div className="text-[10px] font-mono text-[#7c7c77] truncate">
-                        {stage.provider}
+                        {stage.role === 'developer' ? 'qwen/qwen3.8-27b' : stage.provider}
                       </div>
                     </div>
                   </div>
@@ -672,7 +710,7 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
                   <div className="px-4 py-2.5 bg-[#1c1c1b] border-b border-[#2e2e2d] flex items-center justify-between text-xs">
                     <span className="font-mono text-[#cfcfc9]">{currentCodeFile.path}</span>
                     <span className="font-mono text-[11px] text-[#7c7c77]">
-                      {(currentCodeFile.sizeBytes / 1024).toFixed(1)} KB • Développeur (openai/gpt-oss-120b)
+                      {(currentCodeFile.sizeBytes / 1024).toFixed(1)} KB • Développeur (qwen/qwen3.8-27b)
                     </span>
                   </div>
                   <div className="p-4 overflow-x-auto font-mono text-xs leading-relaxed">
@@ -685,7 +723,7 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
                     <>
                       <Loader2 className="w-5 h-5 animate-spin text-[#9b9b96] mx-auto" />
                       <p className="text-sm text-[#9b9b96]">
-                        L’Agent Développeur (<code className="font-mono text-xs">openai/gpt-oss-120b</code>) génère <code className="font-mono text-xs">src/App.tsx</code>…
+                        L’Agent Développeur (<code className="font-mono text-xs">qwen/qwen3.8-27b</code>) génère <code className="font-mono text-xs">src/App.tsx</code>…
                       </p>
                     </>
                   ) : (
@@ -702,6 +740,36 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
           <div className="max-w-5xl mx-auto space-y-4">
             {testResult || reviewerFindings ? (
               <>
+                {/* Verification Mode Banner Badge */}
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[#1c1c1b] border border-[#2e2e2d]">
+                  <div className="flex items-center gap-2.5 text-xs">
+                    {verificationMode === 'e2b-sandbox' ? (
+                      <>
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-medium">
+                          <Cloud className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>E2B Cloud Sandbox</span>
+                        </span>
+                        <span className="text-[#9b9b96]">
+                          Compilation réelle <code className="font-mono text-[11px] text-[#deded9]">npx tsc --noEmit && npm run build</code> •{' '}
+                          <strong className="text-[#ececea]">
+                            {repairAttemptsCount} {repairAttemptsCount > 1 ? 'tentatives' : 'tentative'} de réparation
+                          </strong>
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#262624] border border-[#3a3a37] text-[#ececea] font-medium">
+                          <Cpu className="w-3.5 h-3.5 text-amber-300" />
+                          <span>Audit Statique IA</span>
+                        </span>
+                        <span className="text-[#9b9b96]">
+                          Revue croisée statique par <code className="font-mono text-[11px] text-[#deded9]">gemini-3.8-flash</code> (E2B_API_KEY non configuré ou hors ligne)
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+
                 {/* Top Summary Cards */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div className="bg-[#1e1e1d] border border-[#2e2e2d] rounded-xl p-4">
