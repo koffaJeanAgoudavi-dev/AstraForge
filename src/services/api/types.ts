@@ -1,3 +1,9 @@
+import type {
+  ClarificationPlan,
+  ProjectMemory,
+  Skill,
+} from '../../types';
+
 export interface BackendProjectSpec {
   id: string;
   name: string;
@@ -60,6 +66,22 @@ export interface BackendBuildResponse {
   run_id: number;
   status: string;
   message?: string;
+}
+
+export interface BackendClarifyResponse {
+  project_id: string;
+  status: 'awaiting_clarification';
+  plan: ClarificationPlan;
+}
+
+export interface BackendProjectDetailResponse {
+  project: BackendProjectSpec;
+  latest_run: BackendRun | null;
+  memory?: ProjectMemory;
+}
+
+export interface BackendSkillsResponse {
+  skills: Skill[];
 }
 
 export interface BackendHealthStatus {

@@ -1,42 +1,86 @@
-import { ProjectSpec, ProviderProfile } from '../types';
+import { ProjectSpec, ProviderProfile, Skill } from '../types';
 
 const STORAGE_KEYS = {
   PROJECTS: 'astraforge_projects_v1',
   ACTIVE_PROJECT_ID: 'astraforge_active_project_id',
   PROFILES: 'astraforge_provider_profiles_v1',
+  SKILLS: 'astraforge_skills_v1',
 };
+
+export const DEFAULT_SKILLS: Skill[] = [
+  {
+    id: 'skill-clean-react-arch',
+    name: 'React 19 Clean Architecture',
+    description:
+      'Impose des composants modulaires typés strictement, des hooks mémoïsés et zéro dépendance non déclarée.',
+    instructions:
+      'Utilise exclusivement React 19 + TypeScript strict et lucide-react. Structure clairement les interfaces de domaine en haut du fichier, évite tout `any` implicite, et gère systématiquement les états vides et erreurs de saisie.',
+    activationMode: 'always',
+    capabilities: ['Architecture', 'Code & Refactoring'],
+    enabled: true,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  },
+  {
+    id: 'skill-editorial-dark-ui',
+    name: 'Minimalist Matte Dark UI',
+    description:
+      'Applique une direction artistique sombre mate haute lisibilité (#181817 / #1e1e1d) inspirée des workspaces d’ingénierie modernes.',
+    instructions:
+      'Privilégie une palette sombre mate (#181817, #1e1e1d, bordures #2e2e2d), des espacements respirants, des indicateurs de statut sobres (emerald/amber) et des contrôles accessibles au clavier.',
+    activationMode: 'auto',
+    capabilities: ['UI/UX Design', 'Code & Refactoring'],
+    enabled: true,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  },
+  {
+    id: 'skill-zero-ts-errors-e2b',
+    name: 'Zero-Error Sandbox Guard',
+    description:
+      'Garantit la compatibilité stricte `tsc --noEmit` et corrige chirurgicalement les diagnostics compilateur E2B.',
+    instructions:
+      'Lors du diagnostic d’erreurs TypeScript ou Vite, vérifie chaque icône importée depuis `lucide-react`, type explicitement tous les paramètres de callbacks `(e: React.FormEvent)` et assure un `export default function App()` valide.',
+    activationMode: 'auto',
+    capabilities: ['Debug & Sandbox E2B', 'Code & Refactoring'],
+    enabled: true,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  },
+];
 
 export const DEFAULT_PROFILES: ProviderProfile[] = [
   {
     role: 'architect',
-    preferredProviders: ['openai', 'gemini', 'deepseek', 'mistral', 'groq', 'cerebras'],
+    preferredProviders: ['omniroute', 'gemini', 'groq', 'openai'],
     temperature: 0.1,
-    model: 'gpt-4o / gemini-2.5-pro',
+    model: 'gemini-3.8-flash ⇄ qwen/qwen3.8-27b',
   },
   {
     role: 'developer',
-    preferredProviders: ['deepseek', 'mistral', 'openai', 'gemini', 'cerebras', 'groq'],
-    temperature: 0.1,
-    model: 'deepseek-coder / claude-3-5-sonnet',
+    preferredProviders: ['omniroute', 'groq', 'gemini', 'openai'],
+    temperature: 0.2,
+    model: 'qwen/qwen3.8-27b / gpt-oss-120b',
   },
   {
     role: 'tester',
-    preferredProviders: ['cerebras', 'groq', 'deepseek', 'mistral', 'gemini', 'openai'],
+    preferredProviders: ['omniroute', 'gemini', 'groq'],
     temperature: 0.0,
-    model: 'cerebras-llama3.1-70b / groq-mixtral',
+    model: 'E2B Sandbox + gemini-3.5-flash-lite',
   },
   {
     role: 'reviewer',
-    preferredProviders: ['openai', 'deepseek', 'gemini', 'mistral', 'cerebras', 'groq'],
+    preferredProviders: ['omniroute', 'gemini', 'groq'],
     temperature: 0.0,
-    model: 'gpt-4o / gemini-2.5-flash',
+    model: 'gemini-3.8-flash',
   },
 ];
 
 export const INITIAL_PROJECT: ProjectSpec = {
   id: 'proj-ai-agency-landing',
   name: 'Landing page — AI Agency',
-  description: 'Crée une landing page moderne pour une agence IA avec une section hero, services, témoignages et formulaire de contact.',
+  description:
+    'Crée une landing page moderne pour une agence IA avec une section hero, services, témoignages et formulaire de contact.',
   requirements: [
     'Section Hero percutante avec badge dynamique et bouton CTA',
     'Grille de 3 services d’ingénierie logicielle IA',
@@ -86,6 +130,29 @@ export class AppStateStorage {
       localStorage.setItem(STORAGE_KEYS.PROFILES, JSON.stringify(profiles));
     } catch (e) {
       console.error('Failed to save profiles to localStorage', e);
+    }
+  }
+
+  static getSkills(): Skill[] {
+    try {
+      const data = localStorage.getItem(STORAGE_KEYS.SKILLS);
+      if (data) {
+        const parsed = JSON.parse(data);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    } catch {
+      // fallback
+    }
+    return DEFAULT_SKILLS;
+  }
+
+  static saveSkills(skills: Skill[]): void {
+    try {
+      localStorage.setItem(STORAGE_KEYS.SKILLS, JSON.stringify(skills));
+    } catch (e) {
+      console.error('Failed to save skills to localStorage', e);
     }
   }
 }

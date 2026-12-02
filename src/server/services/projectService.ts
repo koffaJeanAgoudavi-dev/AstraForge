@@ -5,7 +5,21 @@ import {
   isUsingMemoryFallback,
   markPostgresUnavailable,
 } from '../../db/index.ts';
-import { projects, runs, events, projectFiles, testReports } from '../../db/schema.ts';
+import {
+  projects,
+  runs,
+  events,
+  projectFiles,
+  testReports,
+  projectMemories,
+  skills,
+} from '../../db/schema.ts';
+import type {
+  ProjectMemory,
+  Skill,
+  SkillActivationMode,
+  SkillCapability,
+} from '../../types/index.ts';
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -881,5 +895,257 @@ export class ProjectDatabaseService {
         };
       }
     );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Contextual Project Memory (PostgreSQL + In-Memory Store)
+  // ---------------------------------------------------------------------------
+
+  static async getProjectMemory(projectId: string): Promise<ProjectMemory> {
+    const createDefaultMemory = (): ProjectMemory => ({
+      projectId,
+      contextSummary: '',
+      validatedDecisions: [],
+      customNotes: '',
+      resolvedErrors: [],
+      deliberationNotes: [],
+      conversationHistory: [],
+      activeSkillIds: [],
+      updatedAt: new Date().toISOString(),
+    });
+
+    return this.withFallback(
+      async (database) => {
+        const rows = await database
+          .select()
+          .from(projectMemories)
+          .where(eq(projectMemories.projectId, projectId))
+          .limit(1);
+
+        if (rows.length > 0) {
+          const parsed = safeParseJson<ProjectMemory>(
+            rows[0].memoryJson,
+            createDefaultMemory()
+          );
+          getMemoryStore().projectMemories.set(projectId, parsed);
+          return parsed;
+        }
+
+        const memExisting = getMemoryStore().projectMemories.get(projectId);
+        return memExisting || createDefaultMemory();
+      },
+      () => {
+        const store = getMemoryStore();
+        const existing = store.projectMemories.get(projectId);
+        if (existing) return existing;
+        const fresh = createDefaultMemory();
+        store.projectMemories.set(projectId, fresh);
+        return fresh;
+      }
+    );
+  }
+
+  static async saveProjectMemory(
+    projectId: string,
+    patch: Partial<Omit<ProjectMemory, 'projectId'>>
+  ): Promise<ProjectMemory> {
+    const current = await this.getProjectMemory(projectId);
+    const now = new Date();
+    const merged: ProjectMemory = {
+      ...current,
+      ...patch,
+      projectId,
+      updatedAt: now.toISOString(),
+    };
+
+    const saveMem = () => {
+      getMemoryStore().projectMemories.set(projectId, merged);
+      return merged;
+    };
+
+    return this.withFallback(
+      async (database) => {
+        saveMem();
+        const serialized = JSON.stringify(merged);
+        const existing = await database
+          .select()
+          .from(projectMemories)
+          .where(eq(projectMemories.projectId, projectId))
+          .limit(1);
+
+        if (existing.length > 0) {
+          await database
+            .update(projectMemories)
+            .set({ memoryJson: serialized, updatedAt: now })
+            .where(eq(projectMemories.projectId, projectId));
+        } else {
+          await database.insert(projectMemories).values({
+            projectId,
+            memoryJson: serialized,
+            updatedAt: now,
+          });
+        }
+        return merged;
+      },
+      saveMem
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Custom Skills Management (PostgreSQL + In-Memory Store)
+  // ---------------------------------------------------------------------------
+
+  static async listSkills(): Promise<Skill[]> {
+    return this.withFallback(
+      async (database) => {
+        const rows = await database
+          .select()
+          .from(skills)
+          .orderBy(desc(skills.updatedAt));
+
+        const store = getMemoryStore();
+        for (const r of rows) {
+          const sk: Skill = {
+            id: r.id,
+            name: r.name,
+            description: r.description,
+            instructions: r.instructions,
+            activationMode: (r.activationMode as SkillActivationMode) || 'auto',
+            capabilities: safeParseJson<SkillCapability[]>(r.capabilitiesJson, []),
+            enabled: r.enabled,
+            createdAt: r.createdAt?.toISOString() || new Date().toISOString(),
+            updatedAt: r.updatedAt?.toISOString() || new Date().toISOString(),
+          };
+          store.skills.set(sk.id, sk);
+        }
+
+        return Array.from(store.skills.values()).sort(
+          (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+        );
+      },
+      () => {
+        const store = getMemoryStore();
+        return Array.from(store.skills.values()).sort(
+          (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+        );
+      }
+    );
+  }
+
+  static async upsertSkill(input: {
+    id?: string;
+    name: string;
+    description: string;
+    instructions: string;
+    activationMode?: SkillActivationMode;
+    capabilities?: SkillCapability[];
+    enabled?: boolean;
+  }): Promise<Skill> {
+    const now = new Date();
+    const id = input.id?.trim() || `skill-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const store = getMemoryStore();
+    const prev = store.skills.get(id);
+
+    const skillObj: Skill = {
+      id,
+      name: input.name.trim(),
+      description: input.description.trim(),
+      instructions: input.instructions.trim(),
+      activationMode: input.activationMode || prev?.activationMode || 'auto',
+      capabilities: input.capabilities ?? prev?.capabilities ?? ['Code & Refactoring'],
+      enabled: input.enabled !== undefined ? input.enabled : prev?.enabled ?? true,
+      createdAt: prev?.createdAt || now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+
+    const saveMem = () => {
+      store.skills.set(id, skillObj);
+      return skillObj;
+    };
+
+    return this.withFallback(
+      async (database) => {
+        saveMem();
+        const existing = await database
+          .select()
+          .from(skills)
+          .where(eq(skills.id, id))
+          .limit(1);
+
+        if (existing.length > 0) {
+          await database
+            .update(skills)
+            .set({
+              name: skillObj.name,
+              description: skillObj.description,
+              instructions: skillObj.instructions,
+              activationMode: skillObj.activationMode,
+              capabilitiesJson: JSON.stringify(skillObj.capabilities),
+              enabled: skillObj.enabled,
+              updatedAt: now,
+            })
+            .where(eq(skills.id, id));
+        } else {
+          await database.insert(skills).values({
+            id: skillObj.id,
+            name: skillObj.name,
+            description: skillObj.description,
+            instructions: skillObj.instructions,
+            activationMode: skillObj.activationMode,
+            capabilitiesJson: JSON.stringify(skillObj.capabilities),
+            enabled: skillObj.enabled,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        return skillObj;
+      },
+      saveMem
+    );
+  }
+
+  static async deleteSkill(skillId: string): Promise<boolean> {
+    const deleteMem = () => getMemoryStore().skills.delete(skillId);
+
+    return this.withFallback(
+      async (database) => {
+        const removedMem = deleteMem();
+        const deleted = await database
+          .delete(skills)
+          .where(eq(skills.id, skillId))
+          .returning();
+        return removedMem || deleted.length > 0;
+      },
+      deleteMem
+    );
+  }
+
+  /**
+   * Select active Skills for a given task context based on activationMode & capabilities
+   */
+  static async resolveActiveSkillsForTask(
+    taskText: string,
+    targetCapabilities: SkillCapability[],
+    manualSkillIds: string[] = []
+  ): Promise<Skill[]> {
+    const allSkills = await this.listSkills();
+    const lowerTask = taskText.toLowerCase();
+
+    return allSkills.filter((sk) => {
+      if (!sk.enabled) return false;
+      if (sk.activationMode === 'always') return true;
+      if (sk.activationMode === 'manual') {
+        return manualSkillIds.includes(sk.id);
+      }
+      // activationMode === 'auto': match capability overlap or keyword relevance
+      if (manualSkillIds.includes(sk.id)) return true;
+      const capOverlap = sk.capabilities.some((c) => targetCapabilities.includes(c));
+      if (capOverlap) return true;
+      const words = `${sk.name} ${sk.description}`
+        .toLowerCase()
+        .split(/\W+/)
+        .filter((w) => w.length > 4);
+      return words.some((w) => lowerTask.includes(w));
+    });
   }
 }

@@ -9,8 +9,11 @@ import {
   Loader2,
   AlertCircle,
   Sparkles,
+  Wand2,
+  SlidersHorizontal,
+  Edit3,
 } from 'lucide-react';
-import { ProjectSpec } from '../types';
+import { ProjectSpec, Skill } from '../types';
 
 interface WorkspaceSidebarProps {
   isOpen: boolean;
@@ -21,6 +24,10 @@ interface WorkspaceSidebarProps {
   onSearchChange: (q: string) => void;
   onNewBuild: () => void;
   onSelectProject: (project: ProjectSpec) => void;
+  skills: Skill[];
+  onCreateSkill: () => void;
+  onEditSkill: (skill: Skill) => void;
+  onToggleSkillEnabled: (skill: Skill) => void;
 }
 
 function formatRelativeDate(iso: string): string {
@@ -39,7 +46,20 @@ function formatRelativeDate(iso: string): string {
 }
 
 function StatusBadge({ status }: { status: ProjectSpec['status'] }) {
-  if (status === 'building' || status === 'planning' || status === 'testing' || status === 'reviewing') {
+  if (status === 'awaiting_clarification') {
+    return (
+      <span className="inline-flex items-center gap-1 text-[10px] font-medium text-sky-300/90 bg-sky-500/10 border border-sky-500/25 px-1.5 py-0.5 rounded">
+        <SlidersHorizontal className="w-2.5 h-2.5" />
+        Cadrage
+      </span>
+    );
+  }
+  if (
+    status === 'building' ||
+    status === 'planning' ||
+    status === 'testing' ||
+    status === 'reviewing'
+  ) {
     return (
       <span className="inline-flex items-center gap-1 text-[10px] font-medium text-amber-300/90 bg-amber-500/10 border border-amber-500/20 px-1.5 py-0.5 rounded">
         <Loader2 className="w-2.5 h-2.5 animate-spin" />
@@ -86,6 +106,10 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   onSearchChange,
   onNewBuild,
   onSelectProject,
+  skills,
+  onCreateSkill,
+  onEditSkill,
+  onToggleSkillEnabled,
 }) => {
   const filtered = React.useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -122,12 +146,20 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         >
           <Plus className="w-4 h-4" />
         </button>
+        <button
+          type="button"
+          onClick={onCreateSkill}
+          className="w-8 h-8 rounded-lg grid place-items-center bg-[#20201f] border border-[#2e2e2d] text-emerald-400 hover:bg-[#282826] transition-colors"
+          title="+ Créer un Skill"
+        >
+          <Wand2 className="w-4 h-4" />
+        </button>
       </aside>
     );
   }
 
   return (
-    <aside className="w-[272px] shrink-0 bg-[#161615] border-r border-[#2e2e2d] flex flex-col h-screen sticky top-0 select-none">
+    <aside className="w-[280px] shrink-0 bg-[#161615] border-r border-[#2e2e2d] flex flex-col h-screen sticky top-0 select-none">
       {/* Brand + Collapse */}
       <div className="h-13 px-3.5 flex items-center justify-between border-b border-[#2e2e2d]/70">
         <button
@@ -141,7 +173,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
           <span className="text-sm font-semibold text-[#ececea] tracking-tight">
             AstraForge
           </span>
-          <span className="text-[10px] font-mono text-[#7c7c77] border border-[#2e2e2d] rounded px-1.5 py-0.2">
+          <span className="text-[10px] font-mono text-emerald-400/90 border border-emerald-500/25 bg-emerald-500/10 rounded px-1.5 py-0.2">
             Agent
           </span>
         </button>
@@ -188,14 +220,14 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       <div className="px-3 pt-1 pb-1.5 flex items-center justify-between text-[11px] font-medium text-[#7c7c77]">
         <span className="flex items-center gap-1.5">
           <Clock className="w-3 h-3" />
-          Historique des builds
+          Historique des sessions
         </span>
         <span className="font-mono text-[10px]">{filtered.length}</span>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-0.5">
+      <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-0.5 min-h-[140px]">
         {filtered.length === 0 ? (
-          <div className="px-3 py-8 text-center text-xs text-[#6e6e69]">
+          <div className="px-3 py-6 text-center text-xs text-[#6e6e69]">
             <Sparkles className="w-4 h-4 mx-auto mb-2 text-[#52524e]" />
             Aucune session trouvée.
           </div>
@@ -231,10 +263,77 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         )}
       </div>
 
+      {/* Custom Skills Section (Claude / Manus / Gemini style) */}
+      <div className="border-t border-[#2e2e2d] bg-[#151514] px-3 py-3 space-y-2">
+        <div className="flex items-center justify-between">
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#cfcfc9]">
+            <Wand2 className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Skills</span>
+            <span className="font-mono text-[10px] text-[#7c7c77]">
+              ({skills.filter((s) => s.enabled).length}/{skills.length})
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={onCreateSkill}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#232322] hover:bg-[#2c2c2a] border border-[#343432] text-[10px] font-medium text-[#ececea] transition-colors cursor-pointer"
+          >
+            <Plus className="w-3 h-3 text-emerald-400" />
+            <span>+ Créer un Skill</span>
+          </button>
+        </div>
+
+        <div className="max-h-[156px] overflow-y-auto space-y-1 pr-0.5">
+          {skills.map((sk) => (
+            <div
+              key={sk.id}
+              className="group flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-[#1b1b1a] hover:bg-[#222220] border border-[#282826] text-xs"
+            >
+              <button
+                type="button"
+                onClick={() => onToggleSkillEnabled(sk)}
+                className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                title={`${sk.name} — cliquer pour activer/désactiver`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    sk.enabled ? 'bg-emerald-400' : 'bg-[#52524e]'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div
+                    className={`text-[11px] font-medium truncate ${
+                      sk.enabled ? 'text-[#e4e4df]' : 'text-[#7c7c77]'
+                    }`}
+                  >
+                    {sk.name}
+                  </div>
+                  <div className="text-[9px] font-mono text-[#6e6e69] truncate">
+                    {sk.activationMode === 'always'
+                      ? 'Toujours actif'
+                      : sk.activationMode === 'auto'
+                      ? 'Auto'
+                      : 'Manuel'}
+                  </div>
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => onEditSkill(sk)}
+                className="opacity-70 group-hover:opacity-100 p-1 rounded hover:bg-[#2e2e2c] text-[#8e8e89] hover:text-[#ececea] cursor-pointer"
+                title="Modifier ce Skill"
+              >
+                <Edit3 className="w-3 h-3" />
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+
       {/* Subtle Footer */}
       <div className="p-3 border-t border-[#2e2e2d]/70 text-[11px] text-[#7c7c77] flex items-center justify-between">
-        <span className="truncate">Multi-Agent Orchestrator</span>
-        <span className="font-mono text-[10px] text-[#9b9b96]">v2.5</span>
+        <span className="truncate">OmniRoute Autonomous Agent</span>
+        <span className="font-mono text-[10px] text-[#9b9b96]">v2.6</span>
       </div>
     </aside>
   );
