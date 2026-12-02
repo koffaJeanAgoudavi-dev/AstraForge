@@ -7,19 +7,17 @@ import {
   BackendFileContentResponse,
   BackendTestsResponse,
   BackendEvent,
+  BackendClarifyResponse,
+  BackendProjectDetailResponse,
+  BackendSkillsResponse,
 } from './types';
+import type { ProjectMemory, Skill } from '../../types';
 
 export class ProjectsApi {
-  /**
-   * List projects stored in backend
-   */
   static async listProjects(limit = 50): Promise<{ projects: BackendProjectSpec[] }> {
     return apiClient.request<{ projects: BackendProjectSpec[] }>(`/projects?limit=${limit}`);
   }
 
-  /**
-   * Save a project specification in FastAPI state_store
-   */
   static async createProject(project: BackendProjectSpec): Promise<{ project: BackendProjectSpec }> {
     return apiClient.request<{ project: BackendProjectSpec }>('/projects', {
       method: 'POST',
@@ -28,10 +26,78 @@ export class ProjectsApi {
   }
 
   /**
-   * Save project and queue a build in the backend durable worker
+   * Generate an Arena-style interactive Clarification Checklist before starting code generation
    */
+  static async clarifyProject(
+    projectId: string,
+    payload: {
+      name: string;
+      description: string;
+      requirements: string[];
+      type?: string;
+      manualSkillIds?: string[];
+    }
+  ): Promise<BackendClarifyResponse> {
+    return apiClient.request<BackendClarifyResponse>(
+      `/projects/${encodeURIComponent(projectId)}/clarify`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  /**
+   * Confirm validated scoping choices and launch the continuous autonomous agent loop
+   */
+  static async confirmPlanAndLaunch(
+    projectId: string,
+    payload: {
+      selectedOptions: string[];
+      customNotes?: string;
+      manualSkillIds?: string[];
+      publish?: boolean;
+      deploy?: boolean;
+    }
+  ): Promise<BackendBuildResponse> {
+    return apiClient.request<BackendBuildResponse>(
+      `/projects/${encodeURIComponent(projectId)}/confirm-plan`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  /**
+   * Send a continuous follow-up modification instruction inside the active workspace
+   */
+  static async iterateProject(
+    projectId: string,
+    payload: {
+      instruction: string;
+      manualSkillIds?: string[];
+    }
+  ): Promise<BackendBuildResponse> {
+    return apiClient.request<BackendBuildResponse>(
+      `/projects/${encodeURIComponent(projectId)}/iterate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  static async getProjectMemory(
+    projectId: string
+  ): Promise<{ project_id: string; memory: ProjectMemory }> {
+    return apiClient.request<{ project_id: string; memory: ProjectMemory }>(
+      `/projects/${encodeURIComponent(projectId)}/memory`
+    );
+  }
+
   static async buildProject(
-    project: BackendProjectSpec,
+    project: BackendProjectSpec & { manualSkillIds?: string[] },
     publish = false,
     deploy = false
   ): Promise<BackendBuildResponse> {
@@ -45,9 +111,6 @@ export class ProjectsApi {
     });
   }
 
-  /**
-   * Queue a new build on an existing project
-   */
   static async buildExistingProject(
     projectId: string,
     publish = false,
@@ -65,29 +128,18 @@ export class ProjectsApi {
     );
   }
 
-  /**
-   * Retrieve project status and latest run metadata
-   */
-  static async getProject(
-    projectId: string
-  ): Promise<{ project: BackendProjectSpec; latest_run: BackendRun | null }> {
-    return apiClient.request<{ project: BackendProjectSpec; latest_run: BackendRun | null }>(
+  static async getProject(projectId: string): Promise<BackendProjectDetailResponse> {
+    return apiClient.request<BackendProjectDetailResponse>(
       `/projects/${encodeURIComponent(projectId)}`
     );
   }
 
-  /**
-   * List runs for a project
-   */
   static async listRuns(projectId: string, limit = 50): Promise<{ project_id: string; runs: BackendRun[] }> {
     return apiClient.request<{ project_id: string; runs: BackendRun[] }>(
       `/projects/${encodeURIComponent(projectId)}/runs?limit=${limit}`
     );
   }
 
-  /**
-   * Request cancellation of an active run
-   */
   static async cancelRun(
     projectId: string,
     runId: number
@@ -100,9 +152,6 @@ export class ProjectsApi {
     );
   }
 
-  /**
-   * Resume a cancelled run
-   */
   static async resumeRun(
     projectId: string,
     publish = false,
@@ -120,42 +169,59 @@ export class ProjectsApi {
     );
   }
 
-  /**
-   * List files generated in the project workspace
-   */
   static async getFiles(projectId: string): Promise<BackendFilesResponse> {
     return apiClient.request<BackendFilesResponse>(
       `/projects/${encodeURIComponent(projectId)}/files`
     );
   }
 
-  /**
-   * Read the real content of a generated file in the workspace
-   */
   static async getFileContent(projectId: string, filePath: string): Promise<BackendFileContentResponse> {
     return apiClient.request<BackendFileContentResponse>(
       `/projects/${encodeURIComponent(projectId)}/files?path=${encodeURIComponent(filePath)}`
     );
   }
 
-  /**
-   * Fetch real sandbox test results, tester findings and reviewer findings
-   */
   static async getTests(projectId: string): Promise<BackendTestsResponse> {
     return apiClient.request<BackendTestsResponse>(
       `/projects/${encodeURIComponent(projectId)}/tests`
     );
   }
 
-  /**
-   * Polling fallback for build events
-   */
   static async getEvents(
     projectId: string,
     afterId = 0
   ): Promise<{ project_id: string; events: BackendEvent[] }> {
     return apiClient.request<{ project_id: string; events: BackendEvent[] }>(
       `/projects/${encodeURIComponent(projectId)}/events?after_id=${afterId}`
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Custom Skills CRUD API
+  // ---------------------------------------------------------------------------
+  static async listSkills(): Promise<BackendSkillsResponse> {
+    return apiClient.request<BackendSkillsResponse>('/skills');
+  }
+
+  static async saveSkill(skill: Partial<Skill> & { name: string; instructions: string }): Promise<{ skill: Skill }> {
+    if (skill.id) {
+      return apiClient.request<{ skill: Skill }>(`/skills/${encodeURIComponent(skill.id)}`, {
+        method: 'PUT',
+        body: JSON.stringify(skill),
+      });
+    }
+    return apiClient.request<{ skill: Skill }>('/skills', {
+      method: 'POST',
+      body: JSON.stringify(skill),
+    });
+  }
+
+  static async deleteSkill(skillId: string): Promise<{ deleted: boolean; id: string }> {
+    return apiClient.request<{ deleted: boolean; id: string }>(
+      `/skills/${encodeURIComponent(skillId)}`,
+      {
+        method: 'DELETE',
+      }
     );
   }
 }

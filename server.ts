@@ -7,6 +7,7 @@ import { optionalAuth, AuthRequest } from './src/middleware/auth.ts';
 import { isUsingMemoryFallback } from './src/db/index.ts';
 import { ProjectDatabaseService } from './src/server/services/projectService.ts';
 import { BuildOrchestrator, wsClients } from './src/server/services/orchestrator.ts';
+import { OmniRouter } from './src/server/services/omniRouter.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,16 +28,97 @@ app.use('/api', optionalAuth);
 // REST API Routes
 // -----------------------------------------------------------------------------
 
-// Health check
+// Health check + OmniRouter telemetry
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     app: 'AstraForge',
-    version: '1.0.0',
+    version: '2.6.0',
     database: isUsingMemoryFallback() ? 'in-memory' : 'postgresql',
-    mode: 'fullstack-service',
+    mode: 'autonomous-agent-service',
+    omniroute: OmniRouter.getTelemetrySnapshot(),
   });
 });
+
+// OmniRouter dedicated status route
+app.get('/api/omniroute/telemetry', (_req, res) => {
+  res.json(OmniRouter.getTelemetrySnapshot());
+});
+
+// -----------------------------------------------------------------------------
+// Custom Skills CRUD Routes
+// -----------------------------------------------------------------------------
+app.get('/api/skills', async (_req, res) => {
+  try {
+    const list = await ProjectDatabaseService.listSkills();
+    res.json({ skills: list });
+  } catch (err: any) {
+    console.error('Failed to list skills:', err);
+    res.status(500).json({ error: err.message || 'Failed to list skills' });
+  }
+});
+
+app.post('/api/skills', async (req, res) => {
+  try {
+    const { id, name, description, instructions, activationMode, capabilities, enabled } =
+      req.body;
+    if (!name || !instructions) {
+      return res.status(400).json({ error: 'name and instructions are required' });
+    }
+    const skill = await ProjectDatabaseService.upsertSkill({
+      id,
+      name,
+      description: description || '',
+      instructions,
+      activationMode,
+      capabilities,
+      enabled,
+    });
+    res.json({ skill });
+  } catch (err: any) {
+    console.error('Failed to upsert skill:', err);
+    res.status(500).json({ error: err.message || 'Failed to save skill' });
+  }
+});
+
+app.put('/api/skills/:skillId', async (req, res) => {
+  try {
+    const { skillId } = req.params;
+    const { name, description, instructions, activationMode, capabilities, enabled } =
+      req.body;
+    if (!name || !instructions) {
+      return res.status(400).json({ error: 'name and instructions are required' });
+    }
+    const skill = await ProjectDatabaseService.upsertSkill({
+      id: skillId,
+      name,
+      description: description || '',
+      instructions,
+      activationMode,
+      capabilities,
+      enabled,
+    });
+    res.json({ skill });
+  } catch (err: any) {
+    console.error('Failed to update skill:', err);
+    res.status(500).json({ error: err.message || 'Failed to update skill' });
+  }
+});
+
+app.delete('/api/skills/:skillId', async (req, res) => {
+  try {
+    const { skillId } = req.params;
+    const deleted = await ProjectDatabaseService.deleteSkill(skillId);
+    res.json({ deleted, id: skillId });
+  } catch (err: any) {
+    console.error('Failed to delete skill:', err);
+    res.status(500).json({ error: err.message || 'Failed to delete skill' });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// Projects, Interactive Clarification & Continuous Autonomous Agent Routes
+// -----------------------------------------------------------------------------
 
 // List projects (chronological history)
 app.get('/api/projects', async (req, res) => {
@@ -75,10 +157,177 @@ app.post('/api/projects', async (req, res) => {
   }
 });
 
-// Build project (upsert spec & start run)
+// Step 1 of Arena-style flow: Generate interactive Clarification Checklist before execution
+app.post('/api/projects/:projectId/clarify', async (req, res) => {
+  try {
+    const { projectId } = req.params;
+    const { name, description, requirements, type, manualSkillIds } = req.body;
+
+    const existing = await ProjectDatabaseService.getProjectWithLatestRun(projectId);
+    const effectiveName = name || existing?.project.name || 'Projet AstraForge';
+    const effectiveDesc = description ?? existing?.project.description ?? '';
+    const effectiveReqs = Array.isArray(requirements)
+      ? requirements
+      : existing?.project.requirements || [];
+    const effectiveType = type || existing?.project.type || 'web';
+
+    await ProjectDatabaseService.upsertProject({
+      id: projectId,
+      name: effectiveName,
+      description: effectiveDesc,
+      requirements: effectiveReqs,
+      status: 'awaiting_clarification',
+      type: effectiveType,
+      userId: (req as AuthRequest).user?.dbUserId,
+    });
+
+    const plan = await BuildOrchestrator.generateClarificationPlan({
+      projectId,
+      name: effectiveName,
+      description: effectiveDesc,
+      type: effectiveType,
+      requirements: effectiveReqs,
+      manualSkillIds: Array.isArray(manualSkillIds) ? manualSkillIds : [],
+    });
+
+    res.json({
+      project_id: projectId,
+      status: 'awaiting_clarification',
+      plan,
+    });
+  } catch (err: any) {
+    console.error('Failed to generate clarification plan:', err);
+    res.status(500).json({ error: err.message || 'Failed to generate clarification plan' });
+  }
+});
+
+// Step 2 of Arena-style flow: Confirm selected options & launch autonomous continuous agent loop
+app.post('/api/projects/:projectId/confirm-plan', async (req, res) => {
+  try {
+    const { projectId } = req.params;
+    const {
+      selectedOptions,
+      customNotes,
+      manualSkillIds,
+      publish = false,
+      deploy = false,
+    } = req.body;
+
+    const projData = await ProjectDatabaseService.getProjectWithLatestRun(projectId);
+    if (!projData) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+
+    const validatedDecisions: string[] = Array.isArray(selectedOptions)
+      ? selectedOptions.map((s: any) => (typeof s === 'string' ? s : s?.label)).filter(Boolean)
+      : [];
+
+    const mergedRequirements = Array.from(
+      new Set([...projData.project.requirements, ...validatedDecisions])
+    );
+
+    await ProjectDatabaseService.upsertProject({
+      id: projectId,
+      name: projData.project.name,
+      description: projData.project.description,
+      requirements: mergedRequirements,
+      status: 'building',
+      type: projData.project.type,
+      userId: (req as AuthRequest).user?.dbUserId,
+    });
+
+    const currentMemory = await ProjectDatabaseService.getProjectMemory(projectId);
+    const updatedPlan = currentMemory.clarificationPlan
+      ? {
+          ...currentMemory.clarificationPlan,
+          customNotes: String(customNotes || ''),
+          confirmedAt: new Date().toISOString(),
+        }
+      : undefined;
+
+    await ProjectDatabaseService.saveProjectMemory(projectId, {
+      validatedDecisions,
+      customNotes: String(customNotes || ''),
+      clarificationPlan: updatedPlan,
+      activeSkillIds: Array.isArray(manualSkillIds)
+        ? manualSkillIds
+        : currentMemory.activeSkillIds,
+    });
+
+    const run = await ProjectDatabaseService.createRun(
+      projectId,
+      Boolean(publish),
+      Boolean(deploy)
+    );
+
+    BuildOrchestrator.startPipeline(projectId, run.id, {
+      publish: Boolean(publish),
+      deploy: Boolean(deploy),
+      manualSkillIds: Array.isArray(manualSkillIds) ? manualSkillIds : undefined,
+    });
+
+    res.json({
+      project_id: projectId,
+      run_id: run.id,
+      status: 'queued',
+      message: 'Clarification plan confirmed — autonomous agent loop started',
+    });
+  } catch (err: any) {
+    console.error('Failed to confirm plan and start agent:', err);
+    res.status(500).json({ error: err.message || 'Failed to confirm plan' });
+  }
+});
+
+// Continuous follow-up iteration / workspace chat using persisted ProjectMemory
+app.post('/api/projects/:projectId/iterate', async (req, res) => {
+  try {
+    const { projectId } = req.params;
+    const { instruction, manualSkillIds } = req.body;
+    if (!instruction || !String(instruction).trim()) {
+      return res.status(400).json({ error: 'instruction is required' });
+    }
+
+    const projData = await ProjectDatabaseService.getProjectWithLatestRun(projectId);
+    if (!projData) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+
+    await ProjectDatabaseService.updateProjectStatus(projectId, 'building');
+    const run = await ProjectDatabaseService.createRun(projectId, false, false);
+
+    BuildOrchestrator.startPipeline(projectId, run.id, {
+      followUpInstruction: String(instruction).trim(),
+      manualSkillIds: Array.isArray(manualSkillIds) ? manualSkillIds : undefined,
+    });
+
+    res.json({
+      project_id: projectId,
+      run_id: run.id,
+      status: 'queued',
+      message: 'Follow-up autonomous iteration started',
+    });
+  } catch (err: any) {
+    console.error('Failed to trigger follow-up iteration:', err);
+    res.status(500).json({ error: err.message || 'Failed to trigger iteration' });
+  }
+});
+
+// Retrieve contextual ProjectMemory for a project
+app.get('/api/projects/:projectId/memory', async (req, res) => {
+  try {
+    const { projectId } = req.params;
+    const memory = await ProjectDatabaseService.getProjectMemory(projectId);
+    res.json({ project_id: projectId, memory });
+  } catch (err: any) {
+    console.error('Failed to get project memory:', err);
+    res.status(500).json({ error: err.message || 'Failed to retrieve project memory' });
+  }
+});
+
+// Direct build project (upsert spec & start autonomous agent loop directly)
 app.post('/api/projects/build', async (req, res) => {
   try {
-    const { id, name, description, requirements, type } = req.body;
+    const { id, name, description, requirements, type, manualSkillIds } = req.body;
     if (!id || !name) {
       return res.status(400).json({ error: 'id and name are required' });
     }
@@ -86,7 +335,6 @@ app.post('/api/projects/build', async (req, res) => {
     const publish = req.query.publish === 'true';
     const deploy = req.query.deploy === 'true';
 
-    // 1. Upsert project
     await ProjectDatabaseService.upsertProject({
       id,
       name,
@@ -97,17 +345,19 @@ app.post('/api/projects/build', async (req, res) => {
       userId: (req as AuthRequest).user?.dbUserId,
     });
 
-    // 2. Create run
     const run = await ProjectDatabaseService.createRun(id, publish, deploy);
 
-    // 3. Start orchestrator
-    BuildOrchestrator.startPipeline(id, run.id, { publish, deploy });
+    BuildOrchestrator.startPipeline(id, run.id, {
+      publish,
+      deploy,
+      manualSkillIds: Array.isArray(manualSkillIds) ? manualSkillIds : undefined,
+    });
 
     res.json({
       project_id: id,
       run_id: run.id,
       status: 'queued',
-      message: 'Build queued successfully in orchestrator',
+      message: 'Build queued successfully in autonomous orchestrator',
     });
   } catch (err: any) {
     console.error('Failed to start build:', err);
@@ -142,7 +392,7 @@ app.post('/api/projects/:projectId/build', async (req, res) => {
   }
 });
 
-// Get project details + latest run
+// Get project details + latest run + memory
 app.get('/api/projects/:projectId', async (req, res) => {
   try {
     const { projectId } = req.params;
@@ -150,7 +400,8 @@ app.get('/api/projects/:projectId', async (req, res) => {
     if (!result) {
       return res.status(404).json({ error: 'Project not found' });
     }
-    res.json(result);
+    const memory = await ProjectDatabaseService.getProjectMemory(projectId);
+    res.json({ ...result, memory });
   } catch (err: any) {
     console.error('Failed to get project:', err);
     res.status(500).json({ error: err.message || 'Failed to retrieve project' });
@@ -267,7 +518,6 @@ const wss = new WebSocketServer({ noServer: true });
 server.on('upgrade', (request, socket, head) => {
   try {
     const url = new URL(request.url || '', `http://${request.headers.host || 'localhost'}`);
-    // Match /projects/:id/events or /api/projects/:id/events
     const match = url.pathname.match(/^(?:\/api)?\/projects\/([^/]+)\/events/);
     if (match) {
       const projectId = decodeURIComponent(match[1]);
@@ -276,7 +526,6 @@ server.on('upgrade', (request, socket, head) => {
       });
       return;
     }
-    // Let Vite HMR handle non-API upgrade requests in dev mode; only destroy unknown /api WS
     if (url.pathname.startsWith('/api')) {
       socket.destroy();
     }
@@ -292,7 +541,6 @@ wss.on('connection', async (ws: any, _request: any, projectId: string) => {
   const set = wsClients.get(projectId)!;
   set.add(ws);
 
-  // Replay any events already logged for this project so fast starts never miss events
   try {
     const bufferedEvents = await ProjectDatabaseService.getEvents(projectId, 0);
     for (const ev of bufferedEvents) {

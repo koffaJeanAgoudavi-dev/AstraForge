@@ -160,13 +160,13 @@ export const HomeCommandView: React.FC<HomeCommandViewProps> = ({
         <div className="text-center mb-8">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#1e1e1d] border border-[#2e2e2d] text-[11px] text-[#a6a6a0] mb-4">
             <Sparkles className="w-3 h-3 text-emerald-400" />
-            <span>Ingénierie logicielle autonome à vérification croisée</span>
+            <span>Agent d’Ingénierie Autonome Continu • OmniRouter & Cadrage Interactif</span>
           </div>
           <h1 className="font-editorial text-4xl sm:text-5xl md:text-[54px] font-normal tracking-tight text-[#f4f4f1] leading-[1.08]">
             Que voulez-vous construire ?
           </h1>
           <p className="text-sm text-[#8e8e89] mt-3 max-w-lg mx-auto">
-            Décrivez votre produit. AstraForge orchestre l’architecture, la génération React/TypeScript et l’audit croisé en temps réel.
+            Décrivez votre besoin. AstraForge prépare d’abord un plan de cadrage interactif, mobilise vos Skills, puis exécute et vérifie le code en continu.
           </p>
         </div>
 
@@ -299,16 +299,14 @@ export const HomeCommandView: React.FC<HomeCommandViewProps> = ({
               <div className="hidden sm:flex items-center gap-1.5 text-[11px] text-[#8e8e89] bg-[#161615] border border-[#2a2a28] rounded-lg px-2.5 py-1">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                 <span>
-                  Architecte (<code className="font-mono text-[10px] text-[#cfcfc9]">gemini-3.8-flash</code>)
+                  OmniRouter (<code className="font-mono text-[10px] text-[#cfcfc9]">gemini-3.8-flash</code>
                 </span>
                 <ArrowRight className="w-3 h-3 text-[#5a5a56]" />
                 <span>
-                  Développeur (<code className="font-mono text-[10px] text-[#cfcfc9]">qwen/qwen3.8-27b</code>)
+                  <code className="font-mono text-[10px] text-[#cfcfc9]">qwen/qwen3.8-27b</code>)
                 </span>
                 <ArrowRight className="w-3 h-3 text-[#5a5a56]" />
-                <span>
-                  Auditeur (<code className="font-mono text-[10px] text-[#cfcfc9]">gemini-3.8-flash</code>)
-                </span>
+                <span>Boucle E2B (max 6x)</span>
               </div>
             </div>
 
@@ -318,7 +316,7 @@ export const HomeCommandView: React.FC<HomeCommandViewProps> = ({
               disabled={!prompt.trim() || isBuilding}
               className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[#ececea] hover:bg-white text-[#181817] font-medium text-xs transition-all disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
             >
-              <span>Lancer le build</span>
+              <span>Préparer le cadrage</span>
               <ArrowUp className="w-3.5 h-3.5" />
             </button>
           </div>

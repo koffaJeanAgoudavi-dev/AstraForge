@@ -80,6 +80,28 @@ export const testReports = pgTable('test_reports', {
   createdAt: timestamp('created_at').defaultNow(),
 });
 
+// Contextual Project Memory (persisted decisions, resolved errors, conversation history)
+export const projectMemories = pgTable('project_memories', {
+  projectId: text('project_id')
+    .references(() => projects.id)
+    .primaryKey(),
+  memoryJson: text('memory_json').notNull().default('{}'),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+// Custom Agent Skills (Claude / Manus / Gemini style)
+export const skills = pgTable('skills', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  description: text('description').notNull(),
+  instructions: text('instructions').notNull(),
+  activationMode: text('activation_mode').notNull().default('auto'),
+  capabilitiesJson: text('capabilities_json').notNull().default('[]'),
+  enabled: boolean('enabled').notNull().default(true),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
 // Relations
 export const usersRelations = relations(users, ({ many }) => ({
   projects: many(projects),

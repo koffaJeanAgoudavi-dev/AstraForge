@@ -2,6 +2,7 @@ export type ProjectType = 'web' | 'saas' | 'app';
 
 export type ProjectStatus =
   | 'created'
+  | 'awaiting_clarification'
   | 'planning'
   | 'building'
   | 'testing'
@@ -22,7 +23,13 @@ export interface ProjectSpec {
   updatedAt?: string;
 }
 
-export type AgentRole = 'architect' | 'developer' | 'auditor' | 'tester' | 'reviewer' | 'ready';
+export type AgentRole =
+  | 'architect'
+  | 'developer'
+  | 'auditor'
+  | 'tester'
+  | 'reviewer'
+  | 'ready';
 
 export interface AgentStageInfo {
   id: number;
@@ -85,6 +92,8 @@ export interface ReviewFindings {
   repairs?: string[];
   verificationMode?: VerificationMode;
   repairAttempts?: number;
+  activeSkills?: Array<{ id: string; name: string }>;
+  iterations?: number;
 }
 
 export interface DeploymentConfig {
@@ -100,4 +109,77 @@ export interface ProviderProfile {
   preferredProviders: string[];
   temperature: number;
   model: string;
+}
+
+// -----------------------------------------------------------------------------
+// Clarification Checklist (Arena-style interactive scoping before execution)
+// -----------------------------------------------------------------------------
+export interface ClarificationOption {
+  id: string;
+  category: 'Architecture' | 'Fonctionnalité' | 'UI / UX' | 'Qualité & Sandbox';
+  label: string;
+  description: string;
+  recommended: boolean;
+  checked: boolean;
+}
+
+export interface ClarificationPlan {
+  projectId: string;
+  summary: string;
+  options: ClarificationOption[];
+  customNotes: string;
+  generatedBy: string;
+  confirmedAt?: string;
+}
+
+// -----------------------------------------------------------------------------
+// Contextual Project Memory (persisted across autonomous loop & follow-up chat)
+// -----------------------------------------------------------------------------
+export interface ResolvedIssueEntry {
+  iteration: number;
+  issue: string;
+  resolution: string;
+  timestamp: string;
+}
+
+export interface ConversationTurn {
+  role: 'user' | 'agent';
+  message: string;
+  timestamp: string;
+}
+
+export interface ProjectMemory {
+  projectId: string;
+  contextSummary: string;
+  validatedDecisions: string[];
+  customNotes: string;
+  resolvedErrors: ResolvedIssueEntry[];
+  deliberationNotes: string[];
+  conversationHistory: ConversationTurn[];
+  activeSkillIds: string[];
+  clarificationPlan?: ClarificationPlan;
+  updatedAt: string;
+}
+
+// -----------------------------------------------------------------------------
+// Custom Skills System (Claude / Manus / Gemini style)
+// -----------------------------------------------------------------------------
+export type SkillActivationMode = 'always' | 'auto' | 'manual';
+
+export type SkillCapability =
+  | 'Architecture'
+  | 'Code & Refactoring'
+  | 'Debug & Sandbox E2B'
+  | 'UI/UX Design';
+
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  activationMode: SkillActivationMode;
+  capabilities: SkillCapability[];
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
 }

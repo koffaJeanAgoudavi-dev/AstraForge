@@ -8,7 +8,7 @@
     "start": "tsx server.ts",
     "build": "tsc -b && vite build",
     "lint": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/proxy.test.ts",
+    "test": "npx tsx --test tests/proxy.test.ts tests/autonomous-agent.test.ts",
     "preview": "tsx server.ts"
   },
   "dependencies": {

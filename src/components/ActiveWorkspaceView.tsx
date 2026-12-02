@@ -21,6 +21,9 @@ import {
   RotateCw,
   Cloud,
   Cpu,
+  Wand2,
+  Send,
+  Brain,
 } from 'lucide-react';
 import {
   AgentStageInfo,
@@ -30,7 +33,11 @@ import {
   ReviewFindings,
   ProjectStatus,
   ProjectType,
+  ClarificationPlan,
+  ProjectMemory,
+  Skill,
 } from '../types';
+import { ClarificationChecklistPanel } from './ClarificationChecklistPanel';
 
 export type WorkspaceTab = 'architecture' | 'code' | 'audit' | 'logs';
 
@@ -48,6 +55,16 @@ interface ActiveWorkspaceViewProps {
   logs: BuildLogEntry[];
   testResult: TestResult | null;
   reviewerFindings: ReviewFindings | null;
+  clarificationPlan: ClarificationPlan | null;
+  projectMemory: ProjectMemory | null;
+  skills: Skill[];
+  selectedManualSkillIds: string[];
+  onToggleManualSkill: (skillId: string) => void;
+  onConfirmClarification: (payload: {
+    selectedOptions: string[];
+    customNotes: string;
+  }) => void;
+  onSendFollowUp: (instruction: string) => void;
   onCancelBuild: () => void;
   onResumeBuild: () => void;
   onClearLogs: () => void;
@@ -222,6 +239,13 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
   logs,
   testResult,
   reviewerFindings,
+  clarificationPlan,
+  projectMemory,
+  skills,
+  selectedManualSkillIds,
+  onToggleManualSkill,
+  onConfirmClarification,
+  onSendFollowUp,
   onCancelBuild,
   onResumeBuild,
   onClearLogs,
@@ -233,6 +257,29 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
   const [logsDrawerOpen, setLogsDrawerOpen] = useState<boolean>(true);
   const [deviceMode, setDeviceMode] = useState<'desktop' | 'mobile'>('desktop');
   const [previewRefreshKey, setPreviewRefreshKey] = useState<number>(0);
+  const [followUpText, setFollowUpText] = useState<string>('');
+
+  const mobilizedSkills = skills.filter((s) => {
+    if (!s.enabled) return false;
+    if (projectMemory?.activeSkillIds?.length) {
+      return projectMemory.activeSkillIds.includes(s.id);
+    }
+    if (reviewerFindings?.activeSkills?.length) {
+      return reviewerFindings.activeSkills.some((as) => as.id === s.id);
+    }
+    return (
+      s.activationMode === 'always' ||
+      s.activationMode === 'auto' ||
+      selectedManualSkillIds.includes(s.id)
+    );
+  });
+
+  const handleFollowUpSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!followUpText.trim() || isBuilding) return;
+    onSendFollowUp(followUpText.trim());
+    setFollowUpText('');
+  };
 
   const logScrollRef = useRef<HTMLDivElement>(null);
 
@@ -311,10 +358,12 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
               </span>
               <span>•</span>
               <span className="font-mono">
-                {status === 'ready' || status === 'completed'
-                  ? 'Pipeline complété'
+                {status === 'awaiting_clarification'
+                  ? 'En attente de validation du cadrage'
+                  : status === 'ready' || status === 'completed'
+                  ? 'Agent autonome convergé'
                   : isBuilding
-                  ? 'Exécution WebSocket temps réel'
+                  ? 'Boucle autonome WebSocket temps réel'
                   : status === 'failed'
                   ? 'Échec d’exécution'
                   : 'Session prête'}
@@ -334,6 +383,20 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
                 <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#232322] border border-[#363634] text-[#cfcfc9] font-mono text-[10px]">
                   <Cpu className="w-3 h-3 text-amber-300" />
                   <span>Audit Statique IA</span>
+                </span>
+              )}
+
+              {mobilizedSkills.length > 0 && (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#20201f] border border-[#343432] text-[#d4d4cf] font-mono text-[10px]">
+                  <Wand2 className="w-3 h-3 text-emerald-400" />
+                  <span>
+                    {mobilizedSkills.length} Skill{mobilizedSkills.length > 1 ? 's' : ''} :{' '}
+                    {mobilizedSkills
+                      .slice(0, 2)
+                      .map((s) => s.name)
+                      .join(', ')}
+                    {mobilizedSkills.length > 2 ? ` +${mobilizedSkills.length - 2}` : ''}
+                  </span>
                 </span>
               )}
             </div>
@@ -503,8 +566,19 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
 
       {/* Tab Body */}
       <div className="flex-1 p-6 overflow-y-auto">
+        {status === 'awaiting_clarification' && clarificationPlan ? (
+          <ClarificationChecklistPanel
+            plan={clarificationPlan}
+            skills={skills}
+            selectedManualSkillIds={selectedManualSkillIds}
+            onToggleManualSkill={onToggleManualSkill}
+            onConfirmAndLaunch={onConfirmClarification}
+            isSubmitting={isBuilding}
+          />
+        ) : null}
+
         {/* TAB 1: ARCHITECTURE.md + Live App Preview Toggle */}
-        {activeTab === 'architecture' && (
+        {status !== 'awaiting_clarification' && activeTab === 'architecture' && (
           <div className="max-w-5xl mx-auto space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="inline-flex items-center bg-[#1e1e1d] border border-[#2e2e2d] rounded-lg p-0.5">
@@ -659,7 +733,7 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
         )}
 
         {/* TAB 2: GENERATED CODE (src/App.tsx with syntax highlighting & copy) */}
-        {activeTab === 'code' && (
+        {status !== 'awaiting_clarification' && activeTab === 'code' && (
           <div className="max-w-5xl mx-auto space-y-3">
             {/* File Selector Pills + Copy Button */}
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -736,7 +810,7 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
         )}
 
         {/* TAB 3: CROSS-AUDIT REPORT (Findings & Repairs) */}
-        {activeTab === 'audit' && (
+        {status !== 'awaiting_clarification' && activeTab === 'audit' && (
           <div className="max-w-5xl mx-auto space-y-4">
             {testResult || reviewerFindings ? (
               <>
@@ -893,7 +967,7 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
         )}
 
         {/* TAB 4: FULL REAL-TIME LOGS */}
-        {activeTab === 'logs' && (
+        {status !== 'awaiting_clarification' && activeTab === 'logs' && (
           <div className="max-w-5xl mx-auto bg-[#151514] border border-[#2e2e2d] rounded-2xl overflow-hidden">
             <div className="px-4 py-2.5 bg-[#1c1c1b] border-b border-[#2e2e2d] flex items-center justify-between">
               <div className="flex items-center gap-2 text-xs font-medium text-[#ececea]">
@@ -929,6 +1003,41 @@ export const ActiveWorkspaceView: React.FC<ActiveWorkspaceViewProps> = ({
                 </div>
               ))}
             </div>
+          </div>
+        )}
+        {/* Continuous Workspace Chat Bar (ProjectMemory-aware follow-up iterations) */}
+        {status !== 'awaiting_clarification' && (
+          <div className="max-w-5xl mx-auto mt-6 bg-[#1c1c1b] border border-[#2e2e2d] rounded-2xl p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8e8e89]">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[#d4d4cf]">
+                <Brain className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Itération continue (Mémoire contextuelle ProjectMemory active)</span>
+              </span>
+              {projectMemory && projectMemory.validatedDecisions.length > 0 && (
+                <span className="font-mono text-[10px] text-[#7c7c77]">
+                  {projectMemory.validatedDecisions.length} décision(s) conservée(s) •{' '}
+                  {projectMemory.resolvedErrors.length} correctif(s) mémorisé(s)
+                </span>
+              )}
+            </div>
+            <form onSubmit={handleFollowUpSubmit} className="flex items-center gap-2">
+              <input
+                type="text"
+                value={followUpText}
+                onChange={(e) => setFollowUpText(e.target.value)}
+                disabled={isBuilding}
+                placeholder="Demandez une évolution ou un ajustement en langage naturel (ex : ajoute un filtre par date et un mode compact)..."
+                className="flex-1 bg-[#141413] border border-[#2e2e2d] focus:border-[#484845] rounded-xl px-3.5 py-2 text-xs text-[#ececea] placeholder-[#666661] outline-none disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={!followUpText.trim() || isBuilding}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#ececea] hover:bg-white text-[#181817] font-medium text-xs transition-colors disabled:opacity-40 cursor-pointer shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Itérer</span>
+              </button>
+            </form>
           </div>
         )}
       </div>

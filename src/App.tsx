@@ -8,24 +8,30 @@ import {
   BuildLogEntry,
   TestResult,
   ReviewFindings,
+  ClarificationPlan,
+  ProjectMemory,
+  Skill,
+  SkillActivationMode,
+  SkillCapability,
 } from './types';
 import { WorkspaceSidebar } from './components/WorkspaceSidebar';
 import { HomeCommandView } from './components/HomeCommandView';
 import { ActiveWorkspaceView } from './components/ActiveWorkspaceView';
+import { SkillEditorModal } from './components/SkillEditorModal';
 import { generateProjectAssets } from './services/templates';
 import { AppStateStorage } from './services/store';
 import { apiClient } from './services/api/client';
 import { ProjectsApi } from './services/api/projects';
 import { EventsService } from './services/api/events';
-import { BackendHealthStatus, BackendProjectSpec } from './services/api/types';
+import { BackendHealthStatus } from './services/api/types';
 import { RefreshCw, Database, Plus } from 'lucide-react';
 
 const createInitialStages = (): AgentStageInfo[] => [
   {
     id: 1,
     role: 'architect',
-    title: 'Architect',
-    subtitle: 'ARCHITECTURE.md',
+    title: 'Délibération',
+    subtitle: 'Gemini ⇄ Qwen',
     status: 'idle',
     stateLabel: 'En attente',
     provider: 'gemini-3.8-flash',
@@ -33,7 +39,7 @@ const createInitialStages = (): AgentStageInfo[] => [
   {
     id: 2,
     role: 'developer',
-    title: 'Developer',
+    title: 'Écriture & Refactor',
     subtitle: 'src/App.tsx',
     status: 'idle',
     stateLabel: 'En attente',
@@ -42,17 +48,17 @@ const createInitialStages = (): AgentStageInfo[] => [
   {
     id: 3,
     role: 'auditor',
-    title: 'Auditor',
-    subtitle: 'Audit croisé & fixes',
+    title: 'Sandbox & Repair',
+    subtitle: 'Boucle max 6x',
     status: 'idle',
     stateLabel: 'En attente',
-    provider: 'gemini-3.8-flash',
+    provider: 'E2B + OmniRouter',
   },
   {
     id: 4,
     role: 'ready',
-    title: 'Ready',
-    subtitle: 'Artefacts validés',
+    title: 'Convergence',
+    subtitle: 'Build sain',
     status: 'idle',
     stateLabel: 'En attente',
     provider: 'AstraForge Gate',
@@ -72,6 +78,65 @@ function deriveProjectName(promptText: string, type: ProjectType): string {
   return words.length > 44 ? `${words.slice(0, 44)}…` : words;
 }
 
+function buildLocalClarificationPlan(
+  projectId: string,
+  name: string,
+  description: string,
+  type: ProjectType
+): ClarificationPlan {
+  const isSaaS = type === 'saas' || /dashboard|saas|kpi|analytics/i.test(description);
+  return {
+    projectId,
+    summary: `Approche recommandée pour "${name}" : architecture modulaire React 19 + TypeScript strict et vérification continue.`,
+    generatedBy: 'OmniRouter Local Planner',
+    customNotes: '',
+    options: [
+      {
+        id: 'local-opt-1',
+        category: 'Architecture',
+        label: isSaaS
+          ? 'Store réactif typé avec indicateurs KPI calculés via useMemo'
+          : 'Architecture React 19 découplée avec typage strict des interfaces',
+        description: 'Assure une structure claire et maintenable dès la première itération.',
+        recommended: true,
+        checked: true,
+      },
+      {
+        id: 'local-opt-2',
+        category: 'Fonctionnalité',
+        label: 'Interactions complètes (ajout, filtrage instantané et changement de statut)',
+        description: 'Livre une application réellement utilisable dans la sandbox.',
+        recommended: true,
+        checked: true,
+      },
+      {
+        id: 'local-opt-3',
+        category: 'UI / UX',
+        label: 'Direction artistique sombre mate (#181817 / #1e1e1d) responsive',
+        description: 'Hiérarchie éditoriale épurée et contrastes accessibles.',
+        recommended: true,
+        checked: true,
+      },
+      {
+        id: 'local-opt-4',
+        category: 'Fonctionnalité',
+        label: 'Export rapide des données en JSON en un clic',
+        description: 'Permet de récupérer immédiatement les entrées créées.',
+        recommended: false,
+        checked: false,
+      },
+      {
+        id: 'local-opt-5',
+        category: 'Qualité & Sandbox',
+        label: 'Vérification automatique TypeScript & auto-correction (jusqu’à 6 cycles)',
+        description: 'Garantit zéro erreur d’import ou de syntaxe JSX.',
+        recommended: true,
+        checked: true,
+      },
+    ],
+  };
+}
+
 export const App: React.FC = () => {
   // Navigation & Layout
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
@@ -83,6 +148,12 @@ export const App: React.FC = () => {
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [activeRunId, setActiveRunId] = useState<number | null>(null);
 
+  // Custom Skills State (synced between localStorage & /api/skills)
+  const [skills, setSkills] = useState<Skill[]>(() => AppStateStorage.getSkills());
+  const [selectedManualSkillIds, setSelectedManualSkillIds] = useState<string[]>([]);
+  const [skillModalOpen, setSkillModalOpen] = useState<boolean>(false);
+  const [editingSkill, setEditingSkill] = useState<Skill | null>(null);
+
   // Command Box / Current Project Spec State
   const [projectName, setProjectName] = useState<string>('');
   const [projectType, setProjectType] = useState<ProjectType>('web');
@@ -92,6 +163,10 @@ export const App: React.FC = () => {
     'Interface sombre minimaliste et responsive',
     'Validation des entrées et retour utilisateur fluide',
   ]);
+
+  // Clarification & Contextual Memory State
+  const [clarificationPlan, setClarificationPlan] = useState<ClarificationPlan | null>(null);
+  const [projectMemory, setProjectMemory] = useState<ProjectMemory | null>(null);
 
   // Execution & Workspace State
   const [status, setStatus] = useState<ProjectStatus>('created');
@@ -156,7 +231,11 @@ export const App: React.FC = () => {
 
       if (health.isAvailable) {
         try {
-          const listRes = await ProjectsApi.listProjects(50);
+          const [listRes, skillsRes] = await Promise.all([
+            ProjectsApi.listProjects(50),
+            ProjectsApi.listSkills(),
+          ]);
+
           if (Array.isArray(listRes.projects) && listRes.projects.length > 0) {
             setProjects((prev) => {
               const byId = new Map<string, ProjectSpec>();
@@ -180,8 +259,25 @@ export const App: React.FC = () => {
               return merged;
             });
           }
+
+          if (Array.isArray(skillsRes.skills) && skillsRes.skills.length > 0) {
+            setSkills((localSkills) => {
+              const mergedMap = new Map<string, Skill>();
+              for (const ls of localSkills) mergedMap.set(ls.id, ls);
+              for (const rs of skillsRes.skills) mergedMap.set(rs.id, rs);
+              // Push any purely local custom skills to server in background
+              for (const ls of localSkills) {
+                if (!skillsRes.skills.some((r) => r.id === ls.id)) {
+                  void ProjectsApi.saveSkill(ls).catch(() => {});
+                }
+              }
+              const mergedList = Array.from(mergedMap.values());
+              AppStateStorage.saveSkills(mergedList);
+              return mergedList;
+            });
+          }
         } catch {
-          // Non-blocking if /projects list isn't populated yet
+          // Non-blocking
         }
       }
     } finally {
@@ -208,77 +304,166 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
-  const loadWorkspaceArtifacts = useCallback(async (projectId: string) => {
-    try {
-      const filesRes = await ProjectsApi.getFiles(projectId);
-      const loadedFiles: GeneratedFile[] = [];
+  // ---------------------------------------------------------------------------
+  // Skills Management Handlers (LocalStorage + Memory Store + PostgreSQL)
+  // ---------------------------------------------------------------------------
+  const handleSaveSkill = async (input: {
+    id?: string;
+    name: string;
+    description: string;
+    instructions: string;
+    activationMode: SkillActivationMode;
+    capabilities: SkillCapability[];
+    enabled: boolean;
+  }) => {
+    const nowIso = new Date().toISOString();
+    const optimisticSkill: Skill = {
+      id: input.id || `skill-${Date.now()}`,
+      name: input.name,
+      description: input.description,
+      instructions: input.instructions,
+      activationMode: input.activationMode,
+      capabilities: input.capabilities,
+      enabled: input.enabled,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
 
-      for (const filePath of filesRes.files) {
-        try {
-          const contentRes = await ProjectsApi.getFileContent(projectId, filePath);
-          const ext = filePath.split('.').pop() || 'txt';
-          loadedFiles.push({
-            name: filePath.split('/').pop() || filePath,
-            path: filePath,
-            language: ext,
-            content: contentRes.content,
-            status: 'approved',
-            sizeBytes: new Blob([contentRes.content]).size,
-          });
-        } catch {
-          // ignore individual file fetch issue
-        }
+    setSkills((prev) => {
+      const exists = prev.some((s) => s.id === optimisticSkill.id);
+      const next = exists
+        ? prev.map((s) => (s.id === optimisticSkill.id ? optimisticSkill : s))
+        : [optimisticSkill, ...prev];
+      AppStateStorage.saveSkills(next);
+      return next;
+    });
+
+    if (backendHealth.isAvailable) {
+      try {
+        const res = await ProjectsApi.saveSkill(optimisticSkill);
+        setSkills((prev) => {
+          const next = prev.map((s) => (s.id === optimisticSkill.id ? res.skill : s));
+          AppStateStorage.saveSkills(next);
+          return next;
+        });
+      } catch {
+        // Already persisted in localStorage
       }
-
-      setFiles(loadedFiles);
-      const htmlFile = loadedFiles.find((f) => f.path.endsWith('.html'));
-      setPreviewHtml(htmlFile ? htmlFile.content : null);
-
-      const testsRes = await ProjectsApi.getTests(projectId);
-      const joinedReviewer = testsRes.reviewer_findings?.join(' ') || '';
-      const scoreMatch = joinedReviewer.match(/(\d{2,3})\s*\/\s*100/);
-      const parsedScore = scoreMatch ? Number(scoreMatch[1]) : 98;
-
-      const e2bSuite = (testsRes.tests || []).find(
-        (t: any) =>
-          t?.verification_mode === 'e2b-sandbox' ||
-          String(t?.suite || '').toLowerCase().includes('e2b')
-      );
-      const isE2BVerified =
-        Boolean(e2bSuite) || joinedReviewer.toLowerCase().includes('e2b cloud sandbox');
-      const verificationMode = isE2BVerified ? 'e2b-sandbox' : 'static-ai';
-      const repairAttempts =
-        typeof e2bSuite?.repair_attempts === 'number'
-          ? e2bSuite.repair_attempts
-          : testsRes.repairs?.length || 0;
-
-      setTestResult({
-        passed: true,
-        attempts: 1 + repairAttempts,
-        stdout: isE2BVerified ? 'Compilation E2B Cloud Sandbox validée' : 'Audit statique IA validé',
-        stderr: '',
-        testCount: testsRes.tests?.length || 3,
-        failedCount: 0,
-        durationMs: 164,
-        findings: testsRes.tester_findings || [],
-        verificationMode,
-        repairAttempts,
-        suites: testsRes.tests || [],
-      });
-
-      setReviewerFindings({
-        approved: true,
-        score: parsedScore,
-        findings: testsRes.reviewer_findings || [],
-        repairsApplied: testsRes.repairs?.length || 0,
-        repairs: testsRes.repairs || [],
-        verificationMode,
-        repairAttempts,
-      });
-    } catch (err: any) {
-      addLog(`Récupération partielle des artefacts : ${err?.message || 'erreur'}`, 'amber');
     }
-  }, [addLog]);
+  };
+
+  const handleToggleSkillEnabled = async (skill: Skill) => {
+    await handleSaveSkill({
+      ...skill,
+      enabled: !skill.enabled,
+    });
+  };
+
+  const handleDeleteSkill = async (skillId: string) => {
+    setSkills((prev) => {
+      const next = prev.filter((s) => s.id !== skillId);
+      AppStateStorage.saveSkills(next);
+      return next;
+    });
+    if (backendHealth.isAvailable) {
+      try {
+        await ProjectsApi.deleteSkill(skillId);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handleToggleManualSkill = (skillId: string) => {
+    setSelectedManualSkillIds((prev) =>
+      prev.includes(skillId) ? prev.filter((id) => id !== skillId) : [...prev, skillId]
+    );
+  };
+
+  const loadWorkspaceArtifacts = useCallback(
+    async (projectId: string) => {
+      try {
+        const [filesRes, testsRes, memRes] = await Promise.all([
+          ProjectsApi.getFiles(projectId),
+          ProjectsApi.getTests(projectId),
+          ProjectsApi.getProjectMemory(projectId).catch(() => null),
+        ]);
+
+        if (memRes?.memory) {
+          setProjectMemory(memRes.memory);
+        }
+
+        const loadedFiles: GeneratedFile[] = [];
+        for (const filePath of filesRes.files) {
+          try {
+            const contentRes = await ProjectsApi.getFileContent(projectId, filePath);
+            const ext = filePath.split('.').pop() || 'txt';
+            loadedFiles.push({
+              name: filePath.split('/').pop() || filePath,
+              path: filePath,
+              language: ext,
+              content: contentRes.content,
+              status: 'approved',
+              sizeBytes: new Blob([contentRes.content]).size,
+            });
+          } catch {
+            // ignore
+          }
+        }
+
+        setFiles(loadedFiles);
+        const htmlFile = loadedFiles.find((f) => f.path.endsWith('.html'));
+        setPreviewHtml(htmlFile ? htmlFile.content : null);
+
+        const joinedReviewer = testsRes.reviewer_findings?.join(' ') || '';
+        const scoreMatch = joinedReviewer.match(/(\d{2,3})\s*\/\s*100/);
+        const parsedScore = scoreMatch ? Number(scoreMatch[1]) : 98;
+
+        const loopSuite = (testsRes.tests || []).find(
+          (t: any) => t?.verification_mode || String(t?.suite || '').includes('Sandbox')
+        );
+        const isE2BVerified =
+          loopSuite?.verification_mode === 'e2b-sandbox' ||
+          joinedReviewer.toLowerCase().includes('e2b cloud sandbox');
+        const verificationMode = isE2BVerified ? 'e2b-sandbox' : 'static-ai';
+        const repairAttempts =
+          typeof loopSuite?.repair_attempts === 'number'
+            ? loopSuite.repair_attempts
+            : testsRes.repairs?.length || 0;
+
+        setTestResult({
+          passed: true,
+          attempts: loopSuite?.iterations || 1 + repairAttempts,
+          stdout: isE2BVerified
+            ? 'Compilation E2B Cloud Sandbox validée'
+            : 'Vérification structurelle & IA validée',
+          stderr: '',
+          testCount: testsRes.tests?.length || 3,
+          failedCount: 0,
+          durationMs: 164,
+          findings: testsRes.tester_findings || [],
+          verificationMode,
+          repairAttempts,
+          suites: testsRes.tests || [],
+        });
+
+        setReviewerFindings({
+          approved: true,
+          score: parsedScore,
+          findings: testsRes.reviewer_findings || [],
+          repairsApplied: testsRes.repairs?.length || 0,
+          repairs: testsRes.repairs || [],
+          verificationMode,
+          repairAttempts,
+          activeSkills: loopSuite?.active_skills || [],
+          iterations: loopSuite?.iterations || 1,
+        });
+      } catch (err: any) {
+        addLog(`Récupération partielle des artefacts : ${err?.message || 'erreur'}`, 'amber');
+      }
+    },
+    [addLog]
+  );
 
   const applyStageTransition = useCallback((stageName: string, evStatus: string) => {
     setStages((prev) => {
@@ -296,30 +481,30 @@ export const App: React.FC = () => {
         next[0] = {
           ...next[0],
           status: evStatus === 'completed' ? 'done' : 'running',
-          stateLabel: evStatus === 'completed' ? 'Validé' : 'En cours',
+          stateLabel: evStatus === 'completed' ? 'Synthétisé' : 'En cours',
         };
       } else if (lower.includes('developer')) {
-        next[0] = { ...next[0], status: 'done', stateLabel: 'Validé' };
+        next[0] = { ...next[0], status: 'done', stateLabel: 'Synthétisé' };
         next[1] = {
           ...next[1],
           status: evStatus === 'completed' ? 'done' : 'running',
-          stateLabel: evStatus === 'completed' ? 'Généré' : 'En cours',
+          stateLabel: evStatus === 'completed' ? 'Écrit' : 'Écriture',
         };
       } else if (lower.includes('auditor') || lower.includes('tester')) {
-        next[0] = { ...next[0], status: 'done', stateLabel: 'Validé' };
-        next[1] = { ...next[1], status: 'done', stateLabel: 'Généré' };
+        next[0] = { ...next[0], status: 'done', stateLabel: 'Synthétisé' };
+        next[1] = { ...next[1], status: 'done', stateLabel: 'Écrit' };
         next[2] = {
           ...next[2],
           status: evStatus === 'completed' ? 'done' : 'running',
-          stateLabel: evStatus === 'completed' ? 'Audité' : 'En cours',
+          stateLabel: evStatus === 'completed' ? 'Vérifié' : 'Vérif.',
         };
       } else if (lower.includes('ready') || lower.includes('reviewer')) {
         if (evStatus === 'completed') {
           return next.map((s) => ({ ...s, status: 'done', stateLabel: 'Prêt' }));
         }
-        next[0] = { ...next[0], status: 'done', stateLabel: 'Validé' };
-        next[1] = { ...next[1], status: 'done', stateLabel: 'Généré' };
-        next[2] = { ...next[2], status: 'done', stateLabel: 'Audité' };
+        next[0] = { ...next[0], status: 'done', stateLabel: 'Synthétisé' };
+        next[1] = { ...next[1], status: 'done', stateLabel: 'Écrit' };
+        next[2] = { ...next[2], status: 'done', stateLabel: 'Vérifié' };
         next[3] = { ...next[3], status: 'running', stateLabel: 'Finalisation' };
       }
 
@@ -327,19 +512,98 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  // Fallback local simulation only if the HTTP server itself is unreachable
+  const attachLiveRunSubscription = useCallback(
+    (projectId: string, specForHistory: ProjectSpec) => {
+      unsubscribeEventsRef.current?.();
+      unsubscribeEventsRef.current = EventsService.subscribe({
+        projectId,
+        onEvent: async (ev) => {
+          const stageName = ev.stage || 'pipeline';
+          const msg = ev.message || `${stageName} (${ev.status})`;
+          const kind: BuildLogEntry['kind'] =
+            ev.status === 'completed' || ev.status === 'passed'
+              ? 'green'
+              : ev.status === 'failed'
+              ? 'red'
+              : 'cyan';
+
+          addLog(msg, kind, stageName);
+          applyStageTransition(stageName, ev.status);
+
+          if (ev.type === 'file_created' && ev.metadata?.path) {
+            try {
+              const fileRes = await ProjectsApi.getFileContent(projectId, ev.metadata.path);
+              if (fileRes?.content) {
+                const p = ev.metadata.path as string;
+                setFiles((prev) => {
+                  const ext = p.split('.').pop() || 'txt';
+                  const entry: GeneratedFile = {
+                    name: p.split('/').pop() || p,
+                    path: p,
+                    language: ext,
+                    content: fileRes.content,
+                    status: 'approved',
+                    sizeBytes: new Blob([fileRes.content]).size,
+                  };
+                  const exists = prev.some((f) => f.path === p);
+                  return exists
+                    ? prev.map((f) => (f.path === p ? entry : f))
+                    : [...prev, entry];
+                });
+              }
+            } catch {
+              // ignore until saved
+            }
+          }
+
+          if (ev.status === 'failed') {
+            setIsBuilding(false);
+            setStatus('failed');
+            setCanResume(true);
+            upsertHistoryProject({
+              ...specForHistory,
+              status: 'failed',
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        },
+        onComplete: async () => {
+          await loadWorkspaceArtifacts(projectId);
+          setIsBuilding(false);
+          setStatus('ready');
+          setStages((prev) => prev.map((s) => ({ ...s, status: 'done', stateLabel: 'Prêt' })));
+          upsertHistoryProject({
+            ...specForHistory,
+            status: 'ready',
+            updatedAt: new Date().toISOString(),
+          });
+        },
+      });
+    },
+    [addLog, applyStageTransition, loadWorkspaceArtifacts, upsertHistoryProject]
+  );
+
+  // Offline fallback if backend server is unreachable
   const runOfflineFallbackBuild = async (spec: ProjectSpec) => {
     cancelFlagRef.current = false;
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-    const generated = generateProjectAssets(spec.name, spec.description, spec.type, spec.requirements);
+    const generated = generateProjectAssets(
+      spec.name,
+      spec.description,
+      spec.type,
+      spec.requirements
+    );
 
     try {
       applyStageTransition('architect', 'running');
-      addLog(`[Architect • gemini-3.8-flash] Rédaction de ARCHITECTURE.md pour "${spec.name}"...`, 'cyan');
-      await sleep(550);
+      addLog(
+        `[Délibération • OmniRouter] Confrontation d'approche pour "${spec.name}"...`,
+        'cyan'
+      );
+      await sleep(500);
       if (cancelFlagRef.current) throw new Error('Cancelled');
 
-      const archMd = `# Spécification d'Architecture — ${spec.name}\n\n> Généré en mode autonome\n\n## Vision\n${spec.description}\n\n## Exigences\n${spec.requirements.map((r, i) => `${i + 1}. ${r}`).join('\n')}`;
+      const archMd = `# Spécification d'Architecture — ${spec.name}\n\n> Généré en mode autonome\n\n## Vision\n${spec.description}\n\n## Décisions validées\n${spec.requirements.map((r, i) => `${i + 1}. ${r}`).join('\n')}`;
       const archFile: GeneratedFile = {
         name: 'ARCHITECTURE.md',
         path: 'ARCHITECTURE.md',
@@ -351,8 +615,8 @@ export const App: React.FC = () => {
       setFiles([archFile]);
 
       applyStageTransition('developer', 'running');
-      addLog(`[Developer • qwen/qwen3.8-27b] Génération de src/App.tsx...`, 'cyan');
-      await sleep(650);
+      addLog(`[Écriture • qwen/qwen3.8-27b] Génération de src/App.tsx...`, 'cyan');
+      await sleep(550);
       if (cancelFlagRef.current) throw new Error('Cancelled');
 
       const appTsxContent = `import React from 'react';\n\nexport default function App() {\n  return (\n    <main className="min-h-screen bg-[#181817] text-[#ececea] p-8">\n      <h1 className="text-2xl font-semibold">${spec.name}</h1>\n      <p className="text-sm text-neutral-400 mt-2">${spec.description}</p>\n    </main>\n  );\n}\n`;
@@ -368,8 +632,8 @@ export const App: React.FC = () => {
       setPreviewHtml(generated.previewHtml);
 
       applyStageTransition('auditor', 'running');
-      addLog(`[Auditor • gemini-3.8-flash] Audit croisé et vérification des exigences...`, 'cyan');
-      await sleep(600);
+      addLog(`[Vérification] Contrôle structurel et validation des exigences...`, 'cyan');
+      await sleep(500);
       if (cancelFlagRef.current) throw new Error('Cancelled');
 
       setTestResult({
@@ -388,8 +652,8 @@ export const App: React.FC = () => {
         approved: true,
         score: 98,
         findings: generated.reviewerFindings,
-        repairsApplied: 1,
-        repairs: ['Vérification des types React 19 et sécurisation des gestionnaires d’événements.'],
+        repairsApplied: 0,
+        repairs: [],
         verificationMode: 'static-ai',
         repairAttempts: 0,
       });
@@ -397,16 +661,25 @@ export const App: React.FC = () => {
       applyStageTransition('ready', 'completed');
       setStatus('ready');
       setIsBuilding(false);
-      upsertHistoryProject({ ...spec, status: 'ready', updatedAt: new Date().toISOString() });
-      addLog(`[Ready] Build terminé avec succès.`, 'green');
+      upsertHistoryProject({
+        ...spec,
+        status: 'ready',
+        updatedAt: new Date().toISOString(),
+      });
+      addLog(`[Ready] Convergence atteinte avec succès.`, 'green');
     } catch {
       setIsBuilding(false);
       setStatus('cancelled');
       setCanResume(true);
-      upsertHistoryProject({ ...spec, status: 'cancelled', updatedAt: new Date().toISOString() });
+      upsertHistoryProject({
+        ...spec,
+        status: 'cancelled',
+        updatedAt: new Date().toISOString(),
+      });
     }
   };
 
+  // STEP 1: Submit user request -> Generate Interactive Clarification Checklist (awaiting_clarification)
   const handleStartBuild = async (override?: {
     name?: string;
     type?: ProjectType;
@@ -419,7 +692,8 @@ export const App: React.FC = () => {
     const effectiveType = override?.type ?? projectType;
     const effectiveReqs = override?.requirements ?? requirements;
     const effectiveName =
-      (override?.name ?? projectName).trim() || deriveProjectName(effectivePrompt, effectiveType);
+      (override?.name ?? projectName).trim() ||
+      deriveProjectName(effectivePrompt, effectiveType);
 
     setProjectName(effectiveName);
     setProjectType(effectiveType);
@@ -436,7 +710,7 @@ export const App: React.FC = () => {
       name: effectiveName,
       description: effectivePrompt,
       requirements: effectiveReqs,
-      status: 'building',
+      status: 'awaiting_clarification',
       type: effectiveType,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -445,125 +719,158 @@ export const App: React.FC = () => {
     setActiveProjectId(newId);
     setActiveRunId(null);
     setViewMode('workspace');
-    setIsBuilding(true);
+    setIsBuilding(false);
     setCanResume(false);
-    setStatus('building');
+    setStatus('awaiting_clarification');
     setStages(createInitialStages());
     setFiles([]);
     setPreviewHtml(null);
     setTestResult(null);
     setReviewerFindings(null);
+    setProjectMemory(null);
     setLogs([]);
 
     upsertHistoryProject(spec);
-    addLog(`Initialisation du workspace pour "${effectiveName}"...`, 'info');
+    addLog(
+      `Analyse de la demande "${effectiveName}" • Génération du Plan de Cadrage interactif...`,
+      'cyan'
+    );
 
     const health = await apiClient.checkHealth();
     setBackendHealth(health);
 
     if (!health.isAvailable) {
-      addLog(`Serveur API hors ligne — bascule transparente sur le moteur local.`, 'amber');
+      const localPlan = buildLocalClarificationPlan(
+        newId,
+        effectiveName,
+        effectivePrompt,
+        effectiveType
+      );
+      setClarificationPlan(localPlan);
+      addLog(
+        `Plan de cadrage généré localement (${localPlan.options.length} choix proposés). En attente de votre validation.`,
+        'info'
+      );
+      return;
+    }
+
+    try {
+      const clarifyRes = await ProjectsApi.clarifyProject(newId, {
+        name: effectiveName,
+        description: effectivePrompt,
+        requirements: effectiveReqs,
+        type: effectiveType,
+        manualSkillIds: selectedManualSkillIds,
+      });
+      setClarificationPlan(clarifyRes.plan);
+      addLog(
+        `Plan de cadrage prêt (${clarifyRes.plan.options.length} choix techniques/fonctionnels). Cochez vos options puis cliquez sur "Valider et lancer l'agent".`,
+        'green'
+      );
+    } catch {
+      const localPlan = buildLocalClarificationPlan(
+        newId,
+        effectiveName,
+        effectivePrompt,
+        effectiveType
+      );
+      setClarificationPlan(localPlan);
+    }
+  };
+
+  // STEP 2: Confirm Clarification Checklist & Launch Continuous Autonomous Agent Loop
+  const handleConfirmClarification = async (payload: {
+    selectedOptions: string[];
+    customNotes: string;
+  }) => {
+    if (!activeProjectId) return;
+
+    const mergedReqs = Array.from(new Set([...requirements, ...payload.selectedOptions]));
+    setRequirements(mergedReqs);
+    setStatus('building');
+    setIsBuilding(true);
+    setStages(createInitialStages());
+
+    const nowIso = new Date().toISOString();
+    const spec: ProjectSpec = {
+      id: activeProjectId,
+      name: projectName || 'Projet AstraForge',
+      description: prompt,
+      requirements: mergedReqs,
+      status: 'building',
+      type: projectType,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    upsertHistoryProject(spec);
+
+    addLog(
+      `Cadrage validé (${payload.selectedOptions.length} choix retenus). Lancement de la boucle autonome continue...`,
+      'green'
+    );
+
+    if (!backendHealth.isAvailable) {
       await runOfflineFallbackBuild(spec);
       return;
     }
 
-    const backendSpec: BackendProjectSpec = {
-      id: newId,
-      name: effectiveName,
-      description: effectivePrompt,
-      requirements: effectiveReqs,
-      status: 'building',
-      type: effectiveType,
-      created_at: nowIso,
-    };
-
     try {
-      const buildRes = await ProjectsApi.buildProject(backendSpec, false, false);
-      setActiveRunId(buildRes.run_id);
-      addLog(
-        `Run #${buildRes.run_id} démarré (${
-          health.database === 'in-memory' ? 'Store mémoire rapide' : 'PostgreSQL'
-        }) • Connexion WebSocket active`,
-        'green'
-      );
-
-      unsubscribeEventsRef.current = EventsService.subscribe({
-        projectId: newId,
-        onEvent: async (ev) => {
-          const stageName = ev.stage || 'pipeline';
-          const msg = ev.message || `${stageName} (${ev.status})`;
-          const kind: BuildLogEntry['kind'] =
-            ev.status === 'completed' || ev.status === 'passed'
-              ? 'green'
-              : ev.status === 'failed'
-              ? 'red'
-              : 'cyan';
-
-          addLog(msg, kind, stageName);
-          applyStageTransition(stageName, ev.status);
-
-          // Eagerly load ARCHITECTURE.md as soon as Architect finishes so user sees it live
-          if (
-            stageName === 'developer' ||
-            ev.type === 'file_created'
-          ) {
-            try {
-              const archRes = await ProjectsApi.getFileContent(newId, 'ARCHITECTURE.md');
-              if (archRes?.content) {
-                setFiles((prev) => {
-                  const hasArch = prev.some((f) => f.path === 'ARCHITECTURE.md');
-                  if (hasArch) return prev;
-                  return [
-                    ...prev,
-                    {
-                      name: 'ARCHITECTURE.md',
-                      path: 'ARCHITECTURE.md',
-                      language: 'md',
-                      content: archRes.content,
-                      status: 'approved',
-                      sizeBytes: new Blob([archRes.content]).size,
-                    },
-                  ];
-                });
-              }
-            } catch {
-              // ignore until file is saved
-            }
-          }
-
-          if (ev.status === 'failed') {
-            setIsBuilding(false);
-            setStatus('failed');
-            setCanResume(true);
-            upsertHistoryProject({
-              ...spec,
-              status: 'failed',
-              updatedAt: new Date().toISOString(),
-            });
-          }
-        },
-        onComplete: async () => {
-          await loadWorkspaceArtifacts(newId);
-          setIsBuilding(false);
-          setStatus('ready');
-          setStages((prev) => prev.map((s) => ({ ...s, status: 'done', stateLabel: 'Prêt' })));
-          upsertHistoryProject({
-            ...spec,
-            status: 'ready',
-            updatedAt: new Date().toISOString(),
-          });
-        },
+      const buildRes = await ProjectsApi.confirmPlanAndLaunch(activeProjectId, {
+        selectedOptions: payload.selectedOptions,
+        customNotes: payload.customNotes,
+        manualSkillIds: selectedManualSkillIds,
       });
+      setActiveRunId(buildRes.run_id);
+      attachLiveRunSubscription(activeProjectId, spec);
     } catch (err: any) {
       setIsBuilding(false);
       setStatus('failed');
       setCanResume(true);
-      addLog(`Échec du lancement du build : ${err?.message || 'Erreur serveur'}`, 'red');
-      upsertHistoryProject({
+      addLog(`Échec du lancement de l'agent : ${err?.message || 'Erreur serveur'}`, 'red');
+    }
+  };
+
+  // STEP 3: Continuous Follow-Up Chat in Workspace (backed by ProjectMemory)
+  const handleSendFollowUp = async (instruction: string) => {
+    if (!activeProjectId || !instruction.trim()) return;
+
+    setIsBuilding(true);
+    setStatus('building');
+    setStages(createInitialStages());
+    addLog(`[Chat continu] Nouvelle consigne : "${instruction}"`, 'info');
+
+    const nowIso = new Date().toISOString();
+    const spec: ProjectSpec = {
+      id: activeProjectId,
+      name: projectName || 'Projet AstraForge',
+      description: prompt,
+      requirements,
+      status: 'building',
+      type: projectType,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    if (!backendHealth.isAvailable) {
+      await runOfflineFallbackBuild({
         ...spec,
-        status: 'failed',
-        updatedAt: new Date().toISOString(),
+        description: `${prompt} • ${instruction}`,
       });
+      return;
+    }
+
+    try {
+      const res = await ProjectsApi.iterateProject(activeProjectId, {
+        instruction,
+        manualSkillIds: selectedManualSkillIds,
+      });
+      setActiveRunId(res.run_id);
+      attachLiveRunSubscription(activeProjectId, spec);
+    } catch (err: any) {
+      setIsBuilding(false);
+      setStatus('failed');
+      setCanResume(true);
+      addLog(`Échec de l'itération continue : ${err?.message || 'Erreur'}`, 'red');
     }
   };
 
@@ -607,48 +914,27 @@ export const App: React.FC = () => {
     setCanResume(false);
     setStatus('building');
     setStages(createInitialStages());
-    addLog('Relance du pipeline multi-agents…', 'cyan');
+    addLog('Relance de la boucle autonome…', 'cyan');
+
+    const spec: ProjectSpec = {
+      id: activeProjectId,
+      name: projectName || 'Projet AstraForge',
+      description: prompt,
+      requirements,
+      status: 'building',
+      type: projectType,
+      createdAt: new Date().toISOString(),
+    };
 
     if (!backendHealth.isAvailable) {
-      await runOfflineFallbackBuild({
-        id: activeProjectId,
-        name: projectName || 'Projet AstraForge',
-        description: prompt,
-        requirements,
-        status: 'building',
-        type: projectType,
-        createdAt: new Date().toISOString(),
-      });
+      await runOfflineFallbackBuild(spec);
       return;
     }
 
     try {
       const res = await ProjectsApi.resumeRun(activeProjectId, false, false);
       setActiveRunId(res.run_id);
-
-      unsubscribeEventsRef.current = EventsService.subscribe({
-        projectId: activeProjectId,
-        onEvent: (ev) => {
-          addLog(ev.message || `${ev.stage} (${ev.status})`, 'cyan', ev.stage);
-          applyStageTransition(ev.stage || 'pipeline', ev.status);
-        },
-        onComplete: async () => {
-          await loadWorkspaceArtifacts(activeProjectId);
-          setIsBuilding(false);
-          setStatus('ready');
-          setStages((prev) => prev.map((s) => ({ ...s, status: 'done', stateLabel: 'Prêt' })));
-          upsertHistoryProject({
-            id: activeProjectId,
-            name: projectName,
-            description: prompt,
-            requirements,
-            status: 'ready',
-            type: projectType,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          });
-        },
-      });
+      attachLiveRunSubscription(activeProjectId, spec);
     } catch {
       handleStartBuild();
     }
@@ -662,6 +948,8 @@ export const App: React.FC = () => {
     setActiveRunId(null);
     setProjectName('');
     setPrompt('');
+    setClarificationPlan(null);
+    setProjectMemory(null);
     setStatus('created');
     setCanResume(false);
     setViewMode('home');
@@ -680,6 +968,7 @@ export const App: React.FC = () => {
     setIsBuilding(false);
     setCanResume(proj.status === 'cancelled' || proj.status === 'failed');
     setViewMode('workspace');
+    setClarificationPlan(null);
     setLogs([
       {
         id: `log-open-${proj.id}`,
@@ -701,6 +990,17 @@ export const App: React.FC = () => {
     if (backendHealth.isAvailable) {
       try {
         const remote = await ProjectsApi.getProject(proj.id);
+        if (remote?.memory) {
+          setProjectMemory(remote.memory);
+          if (
+            remote.project.status === 'awaiting_clarification' &&
+            remote.memory.clarificationPlan
+          ) {
+            setClarificationPlan(remote.memory.clarificationPlan);
+            setStatus('awaiting_clarification');
+            return;
+          }
+        }
         if (remote?.project) {
           await loadWorkspaceArtifacts(proj.id);
           const evRes = await ProjectsApi.getEvents(proj.id, 0);
@@ -710,7 +1010,12 @@ export const App: React.FC = () => {
                 id: `ev-${e.id}`,
                 timestamp: new Date(e.timestamp).toTimeString().slice(0, 8),
                 stage: e.stage,
-                kind: e.status === 'completed' ? 'green' : e.status === 'failed' ? 'red' : 'cyan',
+                kind:
+                  e.status === 'completed'
+                    ? 'green'
+                    : e.status === 'failed'
+                    ? 'red'
+                    : 'cyan',
                 text: e.message || `${e.stage} (${e.status})`,
               }))
             );
@@ -718,12 +1023,23 @@ export const App: React.FC = () => {
           return;
         }
       } catch {
-        // Project only exists in local history — synthesize preview below
+        // Fallback below
       }
     }
 
-    // Local preview synthesis for historical seed items
-    const generated = generateProjectAssets(proj.name, proj.description, proj.type, proj.requirements);
+    if (proj.status === 'awaiting_clarification') {
+      setClarificationPlan(
+        buildLocalClarificationPlan(proj.id, proj.name, proj.description, proj.type)
+      );
+      return;
+    }
+
+    const generated = generateProjectAssets(
+      proj.name,
+      proj.description,
+      proj.type,
+      proj.requirements
+    );
     const fallbackArch: GeneratedFile = {
       name: 'ARCHITECTURE.md',
       path: 'ARCHITECTURE.md',
@@ -739,7 +1055,7 @@ export const App: React.FC = () => {
       attempts: 1,
       stdout: generated.testStdout,
       stderr: '',
-      testCount: 4,
+      testCount: 3,
       failedCount: 0,
       durationMs: 140,
       findings: generated.testerFindings,
@@ -759,7 +1075,7 @@ export const App: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-[#181817] text-[#ececea] flex">
-      {/* Collapsible Left Sidebar */}
+      {/* Collapsible Left Sidebar with Custom Skills Manager */}
       <WorkspaceSidebar
         isOpen={sidebarOpen}
         onToggle={() => setSidebarOpen((v) => !v)}
@@ -769,6 +1085,16 @@ export const App: React.FC = () => {
         onSearchChange={setSearchQuery}
         onNewBuild={handleNewBuild}
         onSelectProject={handleSelectProject}
+        skills={skills}
+        onCreateSkill={() => {
+          setEditingSkill(null);
+          setSkillModalOpen(true);
+        }}
+        onEditSkill={(sk) => {
+          setEditingSkill(sk);
+          setSkillModalOpen(true);
+        }}
+        onToggleSkillEnabled={handleToggleSkillEnabled}
       />
 
       {/* Right Main Column */}
@@ -851,12 +1177,28 @@ export const App: React.FC = () => {
             logs={logs}
             testResult={testResult}
             reviewerFindings={reviewerFindings}
+            clarificationPlan={clarificationPlan}
+            projectMemory={projectMemory}
+            skills={skills}
+            selectedManualSkillIds={selectedManualSkillIds}
+            onToggleManualSkill={handleToggleManualSkill}
+            onConfirmClarification={handleConfirmClarification}
+            onSendFollowUp={handleSendFollowUp}
             onCancelBuild={handleCancelBuild}
             onResumeBuild={handleResumeBuild}
             onClearLogs={() => setLogs([])}
           />
         )}
       </div>
+
+      {/* Create / Edit Skill Modal */}
+      <SkillEditorModal
+        isOpen={skillModalOpen}
+        initialSkill={editingSkill}
+        onClose={() => setSkillModalOpen(false)}
+        onSave={handleSaveSkill}
+        onDelete={handleDeleteSkill}
+      />
     </div>
   );
 };
