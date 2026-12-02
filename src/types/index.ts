@@ -56,6 +56,8 @@ export interface BuildLogEntry {
   details?: string;
 }
 
+export type VerificationMode = 'e2b-sandbox' | 'static-ai';
+
 export interface TestResult {
   passed: boolean;
   attempts: number;
@@ -65,6 +67,8 @@ export interface TestResult {
   failedCount: number;
   durationMs: number;
   findings: string[];
+  verificationMode?: VerificationMode;
+  repairAttempts?: number;
   suites?: Array<{
     suite: string;
     name: string;
@@ -79,6 +83,8 @@ export interface ReviewFindings {
   findings: string[];
   repairsApplied: number;
   repairs?: string[];
+  verificationMode?: VerificationMode;
+  repairAttempts?: number;
 }
 
 export interface DeploymentConfig {

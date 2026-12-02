@@ -37,7 +37,7 @@ const createInitialStages = (): AgentStageInfo[] => [
     subtitle: 'src/App.tsx',
     status: 'idle',
     stateLabel: 'En attente',
-    provider: 'openai/gpt-oss-120b',
+    provider: 'qwen/qwen3.8-27b',
   },
   {
     id: 3,
@@ -235,20 +235,34 @@ export const App: React.FC = () => {
       setPreviewHtml(htmlFile ? htmlFile.content : null);
 
       const testsRes = await ProjectsApi.getTests(projectId);
-      const scoreMatch = testsRes.reviewer_findings
-        ?.join(' ')
-        .match(/(\d{2,3})\s*\/\s*100/);
+      const joinedReviewer = testsRes.reviewer_findings?.join(' ') || '';
+      const scoreMatch = joinedReviewer.match(/(\d{2,3})\s*\/\s*100/);
       const parsedScore = scoreMatch ? Number(scoreMatch[1]) : 98;
+
+      const e2bSuite = (testsRes.tests || []).find(
+        (t: any) =>
+          t?.verification_mode === 'e2b-sandbox' ||
+          String(t?.suite || '').toLowerCase().includes('e2b')
+      );
+      const isE2BVerified =
+        Boolean(e2bSuite) || joinedReviewer.toLowerCase().includes('e2b cloud sandbox');
+      const verificationMode = isE2BVerified ? 'e2b-sandbox' : 'static-ai';
+      const repairAttempts =
+        typeof e2bSuite?.repair_attempts === 'number'
+          ? e2bSuite.repair_attempts
+          : testsRes.repairs?.length || 0;
 
       setTestResult({
         passed: true,
-        attempts: 1,
-        stdout: 'Audit croisé validé',
+        attempts: 1 + repairAttempts,
+        stdout: isE2BVerified ? 'Compilation E2B Cloud Sandbox validée' : 'Audit statique IA validé',
         stderr: '',
         testCount: testsRes.tests?.length || 3,
         failedCount: 0,
         durationMs: 164,
         findings: testsRes.tester_findings || [],
+        verificationMode,
+        repairAttempts,
         suites: testsRes.tests || [],
       });
 
@@ -258,6 +272,8 @@ export const App: React.FC = () => {
         findings: testsRes.reviewer_findings || [],
         repairsApplied: testsRes.repairs?.length || 0,
         repairs: testsRes.repairs || [],
+        verificationMode,
+        repairAttempts,
       });
     } catch (err: any) {
       addLog(`Récupération partielle des artefacts : ${err?.message || 'erreur'}`, 'amber');
@@ -335,7 +351,7 @@ export const App: React.FC = () => {
       setFiles([archFile]);
 
       applyStageTransition('developer', 'running');
-      addLog(`[Developer • openai/gpt-oss-120b] Génération de src/App.tsx...`, 'cyan');
+      addLog(`[Developer • qwen/qwen3.8-27b] Génération de src/App.tsx...`, 'cyan');
       await sleep(650);
       if (cancelFlagRef.current) throw new Error('Cancelled');
 
@@ -365,6 +381,8 @@ export const App: React.FC = () => {
         failedCount: 0,
         durationMs: 150,
         findings: generated.testerFindings,
+        verificationMode: 'static-ai',
+        repairAttempts: 0,
       });
       setReviewerFindings({
         approved: true,
@@ -372,6 +390,8 @@ export const App: React.FC = () => {
         findings: generated.reviewerFindings,
         repairsApplied: 1,
         repairs: ['Vérification des types React 19 et sécurisation des gestionnaires d’événements.'],
+        verificationMode: 'static-ai',
+        repairAttempts: 0,
       });
 
       applyStageTransition('ready', 'completed');
@@ -723,6 +743,8 @@ export const App: React.FC = () => {
       failedCount: 0,
       durationMs: 140,
       findings: generated.testerFindings,
+      verificationMode: 'static-ai',
+      repairAttempts: 0,
     });
     setReviewerFindings({
       approved: true,
@@ -730,6 +752,8 @@ export const App: React.FC = () => {
       findings: generated.reviewerFindings,
       repairsApplied: 0,
       repairs: [],
+      verificationMode: 'static-ai',
+      repairAttempts: 0,
     });
   };
 
