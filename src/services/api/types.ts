@@ -1,5 +1,6 @@
 import type {
   ClarificationPlan,
+  CleanupProjectsAction,
   ProjectMemory,
   Skill,
 } from '../../types';
@@ -11,8 +12,15 @@ export interface BackendProjectSpec {
   requirements: string[];
   status: string;
   type?: string;
+  archived?: boolean;
   created_at: string;
   updated_at?: string;
+}
+
+export interface BackendCleanupResponse {
+  action: CleanupProjectsAction;
+  affectedCount: number;
+  affectedIds: string[];
 }
 
 export interface BackendRun {

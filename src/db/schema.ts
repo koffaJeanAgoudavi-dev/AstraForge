@@ -18,6 +18,7 @@ export const projects = pgTable('projects', {
   requirements: text('requirements').notNull(), // JSON stringified array of requirements
   status: text('status').notNull().default('created'),
   type: text('type').default('web'),
+  archived: boolean('archived').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
 });

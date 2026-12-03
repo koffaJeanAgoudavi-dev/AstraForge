@@ -10,8 +10,9 @@ import {
   BackendClarifyResponse,
   BackendProjectDetailResponse,
   BackendSkillsResponse,
+  BackendCleanupResponse,
 } from './types';
-import type { ProjectMemory, Skill } from '../../types';
+import type { CleanupProjectsAction, ProjectMemory, Skill } from '../../types';
 
 export class ProjectsApi {
   static async listProjects(limit = 50): Promise<{ projects: BackendProjectSpec[] }> {
@@ -22,6 +23,52 @@ export class ProjectsApi {
     return apiClient.request<{ project: BackendProjectSpec }>('/projects', {
       method: 'POST',
       body: JSON.stringify(project),
+    });
+  }
+
+  /**
+   * Partial update of project: rename (`name`) and/or archive/restore (`archived`)
+   */
+  static async patchProject(
+    projectId: string,
+    patch: { name?: string; archived?: boolean }
+  ): Promise<{ project: BackendProjectSpec }> {
+    return apiClient.request<{ project: BackendProjectSpec }>(
+      `/projects/${encodeURIComponent(projectId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    );
+  }
+
+  /**
+   * Permanently delete a project and its workspace files, logs, and ProjectMemory
+   */
+  static async deleteProject(
+    projectId: string
+  ): Promise<{ deleted: boolean; id: string }> {
+    return apiClient.request<{ deleted: boolean; id: string }>(
+      `/projects/${encodeURIComponent(projectId)}`,
+      {
+        method: 'DELETE',
+      }
+    );
+  }
+
+  /**
+   * Bulk session cleanup ('archive_all' | 'delete_all' | 'delete_archived')
+   */
+  static async cleanupProjects(
+    action: CleanupProjectsAction,
+    keepProjectId?: string
+  ): Promise<BackendCleanupResponse> {
+    return apiClient.request<BackendCleanupResponse>('/projects/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({
+        action,
+        ...(keepProjectId ? { keepProjectId } : {}),
+      }),
     });
   }
 

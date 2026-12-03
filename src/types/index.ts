@@ -19,9 +19,12 @@ export interface ProjectSpec {
   requirements: string[];
   status: ProjectStatus;
   type: ProjectType;
+  archived?: boolean;
   createdAt: string;
   updatedAt?: string;
 }
+
+export type CleanupProjectsAction = 'archive_all' | 'delete_all' | 'delete_archived';
 
 export type AgentRole =
   | 'architect'

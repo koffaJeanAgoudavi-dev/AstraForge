@@ -18,6 +18,7 @@ export interface InMemoryProject {
   requirements: string; // JSON stringified array
   status: string;
   type: string;
+  archived: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
