@@ -11,8 +11,14 @@ import {
   BackendProjectDetailResponse,
   BackendSkillsResponse,
   BackendCleanupResponse,
+  BackendChatResponse,
 } from './types';
-import type { CleanupProjectsAction, ProjectMemory, Skill } from '../../types';
+import type {
+  CleanupProjectsAction,
+  ProjectMemory,
+  Skill,
+  WorkspaceChatMode,
+} from '../../types';
 
 export class ProjectsApi {
   static async listProjects(limit = 50): Promise<{ projects: BackendProjectSpec[] }> {
@@ -109,6 +115,27 @@ export class ProjectsApi {
   ): Promise<BackendBuildResponse> {
     return apiClient.request<BackendBuildResponse>(
       `/projects/${encodeURIComponent(projectId)}/confirm-plan`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  /**
+   * Unified conversational message inside the workspace:
+   * auto-detects or forces 'ask' (fast reply) vs 'build' (autonomous E2B loop)
+   */
+  static async chatProject(
+    projectId: string,
+    payload: {
+      message: string;
+      mode?: WorkspaceChatMode;
+      manualSkillIds?: string[];
+    }
+  ): Promise<BackendChatResponse> {
+    return apiClient.request<BackendChatResponse>(
+      `/projects/${encodeURIComponent(projectId)}/chat`,
       {
         method: 'POST',
         body: JSON.stringify(payload),

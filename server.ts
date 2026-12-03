@@ -223,6 +223,13 @@ app.post('/api/projects/:projectId/clarify', async (req, res) => {
       manualSkillIds: Array.isArray(manualSkillIds) ? manualSkillIds : [],
     });
 
+    await ProjectDatabaseService.upsertTimelineItem(projectId, {
+      id: `msg-user-init-${projectId}`,
+      kind: 'user',
+      text: effectiveDesc || effectiveName,
+      timestamp: new Date().toISOString(),
+    });
+
     res.json({
       project_id: projectId,
       status: 'awaiting_clarification',
@@ -308,6 +315,66 @@ app.post('/api/projects/:projectId/confirm-plan', async (req, res) => {
   } catch (err: any) {
     console.error('Failed to confirm plan and start agent:', err);
     res.status(500).json({ error: err.message || 'Failed to confirm plan' });
+  }
+});
+
+// Unified conversational endpoint: Question/Discussion (`ask`) vs Code Modification (`build`)
+app.post('/api/projects/:projectId/chat', async (req, res) => {
+  try {
+    const { projectId } = req.params;
+    const { message, mode = 'auto', manualSkillIds } = req.body;
+    const trimmedMessage = String(message || '').trim();
+    if (!trimmedMessage) {
+      return res.status(400).json({ error: 'message is required' });
+    }
+
+    const projData = await ProjectDatabaseService.getProjectWithLatestRun(projectId);
+    if (!projData) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+
+    const resolvedMode = BuildOrchestrator.classifyChatIntent(
+      trimmedMessage,
+      mode === 'ask' || mode === 'build' ? mode : 'auto'
+    );
+
+    if (resolvedMode === 'ask') {
+      const askResult = await BuildOrchestrator.answerProjectQuestion({
+        projectId,
+        question: trimmedMessage,
+        manualSkillIds: Array.isArray(manualSkillIds) ? manualSkillIds : undefined,
+      });
+
+      return res.json({
+        project_id: projectId,
+        mode: 'ask',
+        status: projData.project.status,
+        reply: askResult.reply,
+        user_item: askResult.userItem,
+        agent_item: askResult.agentItem,
+        memory: askResult.memory,
+      });
+    }
+
+    // Build / Code Modification mode
+    await ProjectDatabaseService.updateProjectStatus(projectId, 'building');
+    const run = await ProjectDatabaseService.createRun(projectId, false, false);
+
+    BuildOrchestrator.startPipeline(projectId, run.id, {
+      followUpInstruction: trimmedMessage,
+      manualSkillIds: Array.isArray(manualSkillIds) ? manualSkillIds : undefined,
+    });
+
+    return res.json({
+      project_id: projectId,
+      mode: 'build',
+      run_id: run.id,
+      status: 'queued',
+      message: 'Autonomous code evolution started',
+    });
+  } catch (err: any) {
+    console.error('Failed to handle workspace chat:', err);
+    res.status(500).json({ error: err.message || 'Failed to handle workspace chat' });
   }
 });
 

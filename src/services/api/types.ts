@@ -3,6 +3,7 @@ import type {
   CleanupProjectsAction,
   ProjectMemory,
   Skill,
+  ThreadTimelineItem,
 } from '../../types';
 
 export interface BackendProjectSpec {
@@ -81,6 +82,26 @@ export interface BackendClarifyResponse {
   status: 'awaiting_clarification';
   plan: ClarificationPlan;
 }
+
+export interface BackendChatAskResponse {
+  project_id: string;
+  mode: 'ask';
+  status: string;
+  reply: string;
+  user_item: ThreadTimelineItem;
+  agent_item: ThreadTimelineItem;
+  memory: ProjectMemory;
+}
+
+export interface BackendChatBuildResponse {
+  project_id: string;
+  mode: 'build';
+  run_id: number;
+  status: string;
+  message?: string;
+}
+
+export type BackendChatResponse = BackendChatAskResponse | BackendChatBuildResponse;
 
 export interface BackendProjectDetailResponse {
   project: BackendProjectSpec;
