@@ -312,4 +312,94 @@ describe('Continuous Autonomous Agent, OmniRouter, ProjectMemory & Custom Skills
     assert.ok(afterDelArchived.some((p) => p.id === keepId));
     assert.ok(!afterDelArchived.some((p) => p.id === thirdId));
   });
+
+  it('6. Arena Thread Timeline: persists intent narration, collapsible command_group, summary narration, and distinguishes fast Q&A (ask) vs code evolution (build)', async () => {
+    const projectId = `test-thread-${Date.now()}`;
+    await ProjectDatabaseService.upsertProject({
+      id: projectId,
+      name: 'Astra Thread Analytics',
+      description: 'Dashboard analytique financier temps réel',
+      requirements: ['Graphiques KPI', 'Export CSV'],
+      status: 'building',
+      type: 'dashboard',
+    });
+
+    // Seed initial user message in timeline
+    await ProjectDatabaseService.upsertTimelineItem(projectId, {
+      id: `msg-user-init-${projectId}`,
+      kind: 'user',
+      text: 'Dashboard analytique financier temps réel',
+      timestamp: new Date().toISOString(),
+    });
+
+    // Execute autonomous build loop
+    const run = await ProjectDatabaseService.createRun(projectId, false, false);
+    const runId = run.id;
+    await BuildOrchestrator.runAutonomousAgentLoop(projectId, runId, {});
+
+    const memAfterBuild = await ProjectDatabaseService.getProjectMemory(projectId);
+    assert.ok(Array.isArray(memAfterBuild.timeline), 'timeline must be persisted in ProjectMemory');
+
+    const userItem = memAfterBuild.timeline?.find((t) => t.kind === 'user');
+    const intentItem = memAfterBuild.timeline?.find(
+      (t) => t.kind === 'agent_narration' && t.phase === 'intent'
+    );
+    const cmdGroup = memAfterBuild.timeline?.find(
+      (t) => t.kind === 'command_group' && t.runId === runId
+    );
+    const summaryItem = memAfterBuild.timeline?.find(
+      (t) => t.kind === 'agent_narration' && t.phase === 'summary'
+    );
+
+    assert.ok(userItem, 'Initial user bubble persisted');
+    assert.ok(intentItem, 'Agent intent narration persisted before commands');
+    assert.ok(cmdGroup && cmdGroup.kind === 'command_group', 'Collapsible command_group persisted');
+    assert.equal(cmdGroup.status, 'done');
+    assert.ok(cmdGroup.commands.length >= 2, 'Multiple execution steps recorded inside command_group');
+    assert.ok(summaryItem && summaryItem.kind === 'agent_narration', 'Post-action summary narration persisted');
+    assert.ok(
+      summaryItem.filesTouched?.includes('src/App.tsx'),
+      'Summary references touched workspace files'
+    );
+
+    // Verify smart intent classifier distinguishes fast Q&A vs code modification
+    assert.equal(
+      BuildOrchestrator.classifyChatIntent('Pourquoi avoir choisi cette architecture ?', 'auto'),
+      'ask'
+    );
+    assert.equal(
+      BuildOrchestrator.classifyChatIntent('Ajoute un filtre par période et un export PDF', 'auto'),
+      'build'
+    );
+    assert.equal(
+      BuildOrchestrator.classifyChatIntent('Explique ce composant', 'build'),
+      'build'
+    );
+
+    // Execute fast Q&A (`ask`) and verify no new build run is launched and answer is appended to timeline
+    const snapBeforeAsk = await ProjectDatabaseService.getProjectWithLatestRun(projectId);
+    const runIdBeforeAsk = snapBeforeAsk?.latestRun?.id;
+
+    const askRes = await BuildOrchestrator.answerProjectQuestion({
+      projectId,
+      question: 'Quels fichiers composent actuellement ce dashboard ?',
+    });
+
+    assert.ok(askRes.reply.length > 20, 'Fast Q&A returns a structured French explanation');
+    assert.equal(askRes.userItem.kind, 'user');
+    assert.equal(askRes.agentItem.kind, 'agent_narration');
+
+    const snapAfterAsk = await ProjectDatabaseService.getProjectWithLatestRun(projectId);
+    assert.equal(
+      snapAfterAsk?.latestRun?.id,
+      runIdBeforeAsk,
+      'Fast Q&A must NOT spawn a new build/E2B run'
+    );
+
+    const memAfterAsk = await ProjectDatabaseService.getProjectMemory(projectId);
+    assert.ok(
+      memAfterAsk.timeline?.some((t) => t.id === askRes.agentItem.id),
+      'Q&A reply is persisted in timeline across reloads'
+    );
+  });
 });

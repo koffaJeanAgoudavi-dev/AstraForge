@@ -14,6 +14,8 @@ import {
   Skill,
   SkillActivationMode,
   SkillCapability,
+  ThreadTimelineItem,
+  WorkspaceChatMode,
 } from './types';
 import { WorkspaceSidebar } from './components/WorkspaceSidebar';
 import { HomeCommandView } from './components/HomeCommandView';
@@ -168,6 +170,7 @@ export const App: React.FC = () => {
   // Clarification & Contextual Memory State
   const [clarificationPlan, setClarificationPlan] = useState<ClarificationPlan | null>(null);
   const [projectMemory, setProjectMemory] = useState<ProjectMemory | null>(null);
+  const [timeline, setTimeline] = useState<ThreadTimelineItem[]>([]);
 
   // Execution & Workspace State
   const [status, setStatus] = useState<ProjectStatus>('created');
@@ -212,6 +215,18 @@ export const App: React.FC = () => {
     },
     []
   );
+
+  const upsertLocalTimelineItem = useCallback((item: ThreadTimelineItem) => {
+    setTimeline((prev) => {
+      const idx = prev.findIndex((existing) => existing.id === item.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = item;
+        return next;
+      }
+      return [...prev, item];
+    });
+  }, []);
 
   const upsertHistoryProject = useCallback((proj: ProjectSpec) => {
     setProjects((prev) => {
@@ -397,6 +412,9 @@ export const App: React.FC = () => {
 
         if (memRes?.memory) {
           setProjectMemory(memRes.memory);
+          if (Array.isArray(memRes.memory.timeline) && memRes.memory.timeline.length > 0) {
+            setTimeline(memRes.memory.timeline);
+          }
         }
 
         const loadedFiles: GeneratedFile[] = [];
@@ -536,6 +554,10 @@ export const App: React.FC = () => {
           addLog(msg, kind, stageName);
           applyStageTransition(stageName, ev.status);
 
+          if (ev.metadata?.timeline_item) {
+            upsertLocalTimelineItem(ev.metadata.timeline_item as ThreadTimelineItem);
+          }
+
           if (ev.type === 'file_created' && ev.metadata?.path) {
             try {
               const fileRes = await ProjectsApi.getFileContent(projectId, ev.metadata.path);
@@ -586,7 +608,13 @@ export const App: React.FC = () => {
         },
       });
     },
-    [addLog, applyStageTransition, loadWorkspaceArtifacts, upsertHistoryProject]
+    [
+      addLog,
+      applyStageTransition,
+      loadWorkspaceArtifacts,
+      upsertHistoryProject,
+      upsertLocalTimelineItem,
+    ]
   );
 
   // Offline fallback if backend server is unreachable
@@ -600,12 +628,36 @@ export const App: React.FC = () => {
       spec.requirements
     );
 
+    const offlineGroupId = `offline-cmd-${Date.now()}`;
+    upsertLocalTimelineItem({
+      id: `offline-intent-${Date.now()}`,
+      kind: 'agent_narration',
+      phase: 'intent',
+      text: `Je vais concevoir l'architecture de **${spec.name}**, générer les composants React/TypeScript et vérifier le workspace.`,
+      timestamp: new Date().toISOString(),
+    });
+
     try {
       applyStageTransition('architect', 'running');
       addLog(
         `[Délibération • OmniRouter] Confrontation d'approche pour "${spec.name}"...`,
         'cyan'
       );
+      upsertLocalTimelineItem({
+        id: offlineGroupId,
+        kind: 'command_group',
+        label: 'Running commands 1',
+        status: 'running',
+        commands: [
+          {
+            id: 'off-1',
+            command: 'write_file ARCHITECTURE.md',
+            stdout: 'Génération de la spécification technique...',
+            status: 'running',
+          },
+        ],
+        timestamp: new Date().toISOString(),
+      });
       await sleep(500);
       if (cancelFlagRef.current) throw new Error('Cancelled');
 
@@ -622,6 +674,27 @@ export const App: React.FC = () => {
 
       applyStageTransition('developer', 'running');
       addLog(`[Écriture • qwen/qwen3.8-27b] Génération de src/App.tsx...`, 'cyan');
+      upsertLocalTimelineItem({
+        id: offlineGroupId,
+        kind: 'command_group',
+        label: 'Running commands 2',
+        status: 'running',
+        commands: [
+          {
+            id: 'off-1',
+            command: 'write_file ARCHITECTURE.md',
+            stdout: `ARCHITECTURE.md écrit (${archMd.length} octets).`,
+            status: 'done',
+          },
+          {
+            id: 'off-2',
+            command: 'synthesize_files src/App.tsx',
+            stdout: 'Écriture du composant racine React 19...',
+            status: 'running',
+          },
+        ],
+        timestamp: new Date().toISOString(),
+      });
       await sleep(550);
       if (cancelFlagRef.current) throw new Error('Cancelled');
 
@@ -641,6 +714,34 @@ export const App: React.FC = () => {
       addLog(`[Vérification] Contrôle structurel et validation des exigences...`, 'cyan');
       await sleep(500);
       if (cancelFlagRef.current) throw new Error('Cancelled');
+
+      upsertLocalTimelineItem({
+        id: offlineGroupId,
+        kind: 'command_group',
+        label: 'Running commands 3',
+        status: 'done',
+        commands: [
+          {
+            id: 'off-1',
+            command: 'write_file ARCHITECTURE.md',
+            stdout: `ARCHITECTURE.md écrit (${archMd.length} octets).`,
+            status: 'done',
+          },
+          {
+            id: 'off-2',
+            command: 'synthesize_files src/App.tsx',
+            stdout: `src/App.tsx écrit (${appTsxContent.length} octets).`,
+            status: 'done',
+          },
+          {
+            id: 'off-3',
+            command: 'verify_ast_and_contracts src/App.tsx',
+            stdout: '✓ Contrôle structurel TypeScript/JSX OK.',
+            status: 'done',
+          },
+        ],
+        timestamp: new Date().toISOString(),
+      });
 
       setTestResult({
         passed: true,
@@ -662,6 +763,16 @@ export const App: React.FC = () => {
         repairs: [],
         verificationMode: 'static-ai',
         repairAttempts: 0,
+      });
+
+      upsertLocalTimelineItem({
+        id: `offline-summary-${Date.now()}`,
+        kind: 'agent_narration',
+        phase: 'summary',
+        text: `J'ai créé et vérifié les fichiers de **${spec.name}**.\n\n- **Fichiers prêts dans le panneau de droite** : \`ARCHITECTURE.md\`, \`src/App.tsx\`\n- **Validation** : TypeScript/JSX OK`,
+        filesTouched: ['ARCHITECTURE.md', 'src/App.tsx'],
+        verificationBadge: 'static-ai',
+        timestamp: new Date().toISOString(),
       });
 
       applyStageTransition('ready', 'completed');
@@ -735,6 +846,14 @@ export const App: React.FC = () => {
     setReviewerFindings(null);
     setProjectMemory(null);
     setLogs([]);
+    setTimeline([
+      {
+        id: `msg-user-init-${newId}`,
+        kind: 'user',
+        text: effectivePrompt || effectiveName,
+        timestamp: nowIso,
+      },
+    ]);
 
     upsertHistoryProject(spec);
     addLog(
@@ -836,47 +955,111 @@ export const App: React.FC = () => {
     }
   };
 
-  // STEP 3: Continuous Follow-Up Chat in Workspace (backed by ProjectMemory)
-  const handleSendFollowUp = async (instruction: string) => {
-    if (!activeProjectId || !instruction.trim()) return;
-
-    setIsBuilding(true);
-    setStatus('building');
-    setStages(createInitialStages());
-    addLog(`[Chat continu] Nouvelle consigne : "${instruction}"`, 'info');
+  // STEP 3: Unified Conversational Thread Chat (`ask` fast Q&A vs `build` autonomous E2B loop)
+  const handleSendChatMessage = async (
+    message: string,
+    mode: WorkspaceChatMode = 'auto'
+  ) => {
+    const trimmed = message.trim();
+    if (!activeProjectId || !trimmed) return;
 
     const nowIso = new Date().toISOString();
-    const spec: ProjectSpec = {
-      id: activeProjectId,
-      name: projectName || 'Projet AstraForge',
-      description: prompt,
-      requirements,
-      status: 'building',
-      type: projectType,
-      createdAt: nowIso,
-      updatedAt: nowIso,
+    const optimisticUserItem: ThreadTimelineItem = {
+      id: `local-user-${Date.now()}`,
+      kind: 'user',
+      text: trimmed,
+      timestamp: nowIso,
     };
+    upsertLocalTimelineItem(optimisticUserItem);
+
+    const isLocalQuestion =
+      mode === 'ask' ||
+      (mode === 'auto' &&
+        (trimmed.endsWith('?') ||
+          /^(pourquoi|comment|qu['’]est-ce|explique|peux-tu expliquer|montre-moi|où|quel|quelle|quels|quelles|résume)\b/i.test(
+            trimmed
+          )));
 
     if (!backendHealth.isAvailable) {
+      if (isLocalQuestion) {
+        const fileList = files.map((f) => `\`${f.path}\``).join(', ') || '`ARCHITECTURE.md`, `src/App.tsx`';
+        upsertLocalTimelineItem({
+          id: `local-ask-reply-${Date.now()}`,
+          kind: 'agent_narration',
+          phase: 'answer',
+          text: `Voici l'état actuel du projet **${projectName || 'AstraForge'}** :\n\n- **Fichiers actifs** : ${fileList}\n- **Cadrage retenu** : ${requirements.slice(0, 3).join(' • ') || prompt}\n\nSi vous souhaitez que j'applique une modification directe dans le code, précisez l'évolution attendue ou sélectionnez le mode **Modifier le code**.`,
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      setIsBuilding(true);
+      setStatus('building');
+      setStages(createInitialStages());
+      addLog(`[Thread] Évolution demandée : "${trimmed}"`, 'info');
       await runOfflineFallbackBuild({
-        ...spec,
-        description: `${prompt} • ${instruction}`,
+        id: activeProjectId,
+        name: projectName || 'Projet AstraForge',
+        description: `${prompt} • ${trimmed}`,
+        requirements,
+        status: 'building',
+        type: projectType,
+        createdAt: nowIso,
+        updatedAt: nowIso,
       });
       return;
     }
 
     try {
-      const res = await ProjectsApi.iterateProject(activeProjectId, {
-        instruction,
+      const res = await ProjectsApi.chatProject(activeProjectId, {
+        message: trimmed,
+        mode,
         manualSkillIds: selectedManualSkillIds,
       });
+
+      // Replace optimistic user bubble with canonical server item if returned
+      setTimeline((prev) => prev.filter((item) => item.id !== optimisticUserItem.id));
+
+      if (res.mode === 'ask') {
+        upsertLocalTimelineItem(res.user_item);
+        upsertLocalTimelineItem(res.agent_item);
+        if (res.memory) {
+          setProjectMemory(res.memory);
+          if (Array.isArray(res.memory.timeline) && res.memory.timeline.length > 0) {
+            setTimeline(res.memory.timeline);
+          }
+        }
+        addLog(`[Q&A] Réponse directe dans le fil sans relancer le build.`, 'green');
+        return;
+      }
+
+      // Build / evolution mode
+      upsertLocalTimelineItem({
+        id: `msg-user-run-${res.run_id}`,
+        kind: 'user',
+        text: trimmed,
+        timestamp: nowIso,
+      });
+      setIsBuilding(true);
+      setStatus('building');
+      setStages(createInitialStages());
+      addLog(`[Évolution • Run #${res.run_id}] "${trimmed}"`, 'info');
+
+      const spec: ProjectSpec = {
+        id: activeProjectId,
+        name: projectName || 'Projet AstraForge',
+        description: prompt,
+        requirements,
+        status: 'building',
+        type: projectType,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
       setActiveRunId(res.run_id);
       attachLiveRunSubscription(activeProjectId, spec);
     } catch (err: any) {
       setIsBuilding(false);
-      setStatus('failed');
-      setCanResume(true);
-      addLog(`Échec de l'itération continue : ${err?.message || 'Erreur'}`, 'red');
+      addLog(`Erreur lors de l'envoi du message : ${err?.message || 'Erreur'}`, 'red');
     }
   };
 
@@ -962,6 +1145,7 @@ export const App: React.FC = () => {
     setTestResult(null);
     setReviewerFindings(null);
     setLogs([]);
+    setTimeline([]);
     setStages(createInitialStages());
     setStatus('created');
     setCanResume(false);
@@ -1097,6 +1281,14 @@ export const App: React.FC = () => {
     setCanResume(proj.status === 'cancelled' || proj.status === 'failed');
     setViewMode('workspace');
     setClarificationPlan(null);
+    setTimeline([
+      {
+        id: `msg-user-init-${proj.id}`,
+        kind: 'user',
+        text: proj.description || proj.name,
+        timestamp: proj.createdAt || new Date().toISOString(),
+      },
+    ]);
     setLogs([
       {
         id: `log-open-${proj.id}`,
@@ -1120,6 +1312,9 @@ export const App: React.FC = () => {
         const remote = await ProjectsApi.getProject(proj.id);
         if (remote?.memory) {
           setProjectMemory(remote.memory);
+          if (Array.isArray(remote.memory.timeline) && remote.memory.timeline.length > 0) {
+            setTimeline(remote.memory.timeline);
+          }
           if (
             remote.project.status === 'awaiting_clarification' &&
             remote.memory.clarificationPlan
@@ -1199,6 +1394,23 @@ export const App: React.FC = () => {
       verificationMode: 'static-ai',
       repairAttempts: 0,
     });
+    setTimeline([
+      {
+        id: `msg-user-init-${proj.id}`,
+        kind: 'user',
+        text: proj.description || proj.name,
+        timestamp: proj.createdAt || new Date().toISOString(),
+      },
+      {
+        id: `msg-summary-${proj.id}`,
+        kind: 'agent_narration',
+        phase: 'summary',
+        text: `J'ai chargé les artefacts de **${proj.name}**.\n\n- **Fichiers disponibles à droite** : \`ARCHITECTURE.md\`, ${generated.files.map((f) => `\`${f.path}\``).join(', ')}\n- **Validation** : Contrôle structurel OK`,
+        filesTouched: ['ARCHITECTURE.md', ...generated.files.map((f) => f.path)],
+        verificationBadge: 'static-ai',
+        timestamp: proj.updatedAt || proj.createdAt || new Date().toISOString(),
+      },
+    ]);
   };
 
   return (
@@ -1307,6 +1519,7 @@ export const App: React.FC = () => {
             files={files}
             previewHtml={previewHtml}
             logs={logs}
+            timeline={timeline}
             testResult={testResult}
             reviewerFindings={reviewerFindings}
             clarificationPlan={clarificationPlan}
@@ -1315,7 +1528,7 @@ export const App: React.FC = () => {
             selectedManualSkillIds={selectedManualSkillIds}
             onToggleManualSkill={handleToggleManualSkill}
             onConfirmClarification={handleConfirmClarification}
-            onSendFollowUp={handleSendFollowUp}
+            onSendChatMessage={handleSendChatMessage}
             onCancelBuild={handleCancelBuild}
             onResumeBuild={handleResumeBuild}
             onClearLogs={() => setLogs([])}

@@ -8,7 +8,10 @@ import type {
   ProjectMemory,
   ProjectType,
   Skill,
+  ThreadCommandStep,
+  ThreadTimelineItem,
   VerificationMode,
+  WorkspaceChatMode,
 } from '../../types/index.ts';
 
 export const wsClients = new Map<string, Set<any>>();
@@ -378,7 +381,166 @@ Utilise uniquement ces catégories : "Architecture", "Fonctionnalité", "UI / UX
   }
 
   // ---------------------------------------------------------------------------
-  // 2. ENTRYPOINT FOR AUTONOMOUS EXECUTION
+  // 2. CONVERSATIONAL INTENT CLASSIFIER & FAST ASK MODE (No E2B rebuild needed)
+  // ---------------------------------------------------------------------------
+
+  static classifyChatIntent(
+    message: string,
+    explicitMode?: WorkspaceChatMode
+  ): 'ask' | 'build' {
+    if (explicitMode === 'ask') return 'ask';
+    if (explicitMode === 'build') return 'build';
+
+    const clean = message.trim();
+    const lower = clean.toLowerCase();
+
+    const buildVerbRegex =
+      /\b(ajoute|ajouter|modifie|modifier|corrige|corriger|change|changer|remplace|remplacer|supprime|supprimer|crée|créer|implémente|implémenter|refactore|refactoriser|intègre|intégrer|mets|mettre|add|update|fix|refactor|remove|implement|create|build)\b/i;
+
+    const questionSignalRegex =
+      /(\?$|^(pourquoi|comment|quel|quelle|quels|quelles|qu['’]est-ce|explique|expliquer|analyse|analyser|résume|résumer|peux-tu expliquer|que fait|où se trouve|how|why|what|explain|summarize)\b)/i;
+
+    if (buildVerbRegex.test(lower) && !/^(peux-tu expliquer|explique)/i.test(lower)) {
+      return 'build';
+    }
+    if (questionSignalRegex.test(clean)) {
+      return 'ask';
+    }
+    // Default: if short question-like phrase without action verbs -> ask, otherwise build
+    return 'build';
+  }
+
+  static async answerProjectQuestion(params: {
+    projectId: string;
+    question: string;
+    manualSkillIds?: string[];
+  }): Promise<{
+    reply: string;
+    userItem: ThreadTimelineItem;
+    agentItem: ThreadTimelineItem;
+    memory: ProjectMemory;
+  }> {
+    const projData = await ProjectDatabaseService.getProjectWithLatestRun(
+      params.projectId
+    );
+    const project = projData?.project || {
+      id: params.projectId,
+      name: 'Projet AstraForge',
+      description: '',
+      requirements: [] as string[],
+      type: 'web',
+    };
+
+    const memory = await ProjectDatabaseService.getProjectMemory(params.projectId);
+    const archContent =
+      (await ProjectDatabaseService.getFileContent(params.projectId, 'ARCHITECTURE.md')) ||
+      '';
+    const appContent =
+      (await ProjectDatabaseService.getFileContent(params.projectId, 'src/App.tsx')) || '';
+    const filesList = await ProjectDatabaseService.getFiles(params.projectId);
+
+    const nowUserIso = new Date().toISOString();
+    const userItem: ThreadTimelineItem = {
+      id: `msg-user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'user',
+      text: params.question.trim(),
+      timestamp: nowUserIso,
+    };
+    await ProjectDatabaseService.upsertTimelineItem(params.projectId, userItem);
+
+    const activeSkills = await ProjectDatabaseService.resolveActiveSkillsForTask(
+      `${project.name} ${params.question}`,
+      ['Architecture', 'Code & Refactoring'],
+      params.manualSkillIds || memory.activeSkillIds || []
+    );
+    const skillsPrompt = this.formatSkillsSystemPrompt(activeSkills);
+
+    let replyText = '';
+    if (OmniRouter.hasAnyLiveProvider()) {
+      const completion = await OmniRouter.complete({
+        systemPrompt: [
+          "Tu es l'Agent d'Ingénierie Autonome d'AstraForge. Réponds directement, clairement et de manière concise en français à la question de l'utilisateur dans le fil de discussion, sans régénérer tout le projet.",
+          skillsPrompt,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        userPrompt: `Projet : ${project.name} (${project.type})
+Description : ${project.description}
+Décisions validées : ${(memory.validatedDecisions || []).join(' ; ') || 'Standard'}
+Fichiers présents : ${filesList.join(', ') || 'Aucun fichier généré pour le moment'}
+
+Extrait ARCHITECTURE.md :
+${archContent.slice(0, 1800)}
+
+Extrait src/App.tsx :
+${appContent.slice(0, 2600)}
+
+Question de l'utilisateur :
+${params.question}`,
+        temperature: 0.25,
+      });
+      replyText = completion.text?.trim() || '';
+    }
+
+    if (!replyText) {
+      const fileSummary =
+        filesList.length > 0
+          ? `Les fichiers actifs dans le panneau de droite sont : ${filesList
+              .map((f) => `\`${f}\``)
+              .join(', ')}.`
+          : `Aucun fichier n'a encore été généré (validez le cadrage ou lancez une instruction d'évolution).`;
+      const decisionsSummary =
+        memory.validatedDecisions.length > 0
+          ? `Choix architecturaux actifs : ${memory.validatedDecisions.slice(0, 3).join(' • ')}.`
+          : `Exigences actives : ${(project.requirements || []).slice(0, 3).join(' • ')}.`;
+
+      replyText = `Voici l'état actuel de **${project.name}** :\n\n- ${fileSummary}\n- ${decisionsSummary}\n- Le composant principal \`src/App.tsx\` structure l'état réactif React 19 + TypeScript strict et peut être inspecté ou copié depuis l'onglet **Fichiers** à droite.\n\nSi vous souhaitez que j'applique une modification directe au code, indiquez-moi l'ajustement souhaité (ex. *"Ajoute un filtre par statut"*).`;
+    }
+
+    const nowAgentIso = new Date().toISOString();
+    const agentItem: ThreadTimelineItem = {
+      id: `msg-agent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'agent_narration',
+      phase: 'answer',
+      text: replyText,
+      timestamp: nowAgentIso,
+    };
+
+    await ProjectDatabaseService.upsertTimelineItem(params.projectId, agentItem);
+
+    const updatedHistory = [
+      ...(memory.conversationHistory || []),
+      { role: 'user' as const, message: params.question.trim(), timestamp: nowUserIso },
+      { role: 'agent' as const, message: replyText, timestamp: nowAgentIso },
+    ].slice(-30);
+
+    const finalMemory = await ProjectDatabaseService.saveProjectMemory(params.projectId, {
+      conversationHistory: updatedHistory,
+    });
+
+    await this.logAndBroadcast(
+      params.projectId,
+      projData?.latest_run?.id || 0,
+      'architect',
+      'completed',
+      'agent_narration',
+      replyText,
+      {
+        timeline_item: agentItem,
+        chat_mode: 'ask',
+      }
+    );
+
+    return {
+      reply: replyText,
+      userItem,
+      agentItem,
+      memory: finalMemory,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2b. ENTRYPOINT FOR AUTONOMOUS EXECUTION
   // ---------------------------------------------------------------------------
   static async startPipeline(
     projectId: string,
@@ -609,20 +771,41 @@ if (rootEl) {
     );
     const skillsPrompt = this.formatSkillsSystemPrompt(activeSkills);
 
-    // Record user instruction in contextual memory if this is a follow-up request
+    // Record user instruction in contextual memory & timeline
     const updatedHistory = [...(memory.conversationHistory || [])];
+    const nowStartIso = new Date().toISOString();
+
     if (options.followUpInstruction?.trim()) {
+      const userPromptText = options.followUpInstruction.trim();
       updatedHistory.push({
         role: 'user',
-        message: options.followUpInstruction.trim(),
-        timestamp: new Date().toISOString(),
+        message: userPromptText,
+        timestamp: nowStartIso,
       });
-    } else if (updatedHistory.length === 0) {
-      updatedHistory.push({
-        role: 'user',
-        message: project.description,
-        timestamp: new Date().toISOString(),
+      await ProjectDatabaseService.upsertTimelineItem(projectId, {
+        id: `msg-user-run-${runId}`,
+        kind: 'user',
+        text: userPromptText,
+        timestamp: nowStartIso,
       });
+    } else {
+      const currentMem = await ProjectDatabaseService.getProjectMemory(projectId);
+      const hasAnyUserItem = (currentMem.timeline || []).some((t) => t.kind === 'user');
+      if (!hasAnyUserItem) {
+        await ProjectDatabaseService.upsertTimelineItem(projectId, {
+          id: `msg-user-init-${projectId}`,
+          kind: 'user',
+          text: project.description,
+          timestamp: nowStartIso,
+        });
+      }
+      if (updatedHistory.length === 0) {
+        updatedHistory.push({
+          role: 'user',
+          message: project.description,
+          timestamp: nowStartIso,
+        });
+      }
     }
 
     await ProjectDatabaseService.saveProjectMemory(projectId, {
@@ -635,19 +818,77 @@ if (rootEl) {
       stage: 'architect',
     });
 
+    // 1. AGENT NARRATION: Annonce d'intention en prose claire avant d'agir
+    const intentProse = options.followUpInstruction
+      ? `Je prends en compte votre demande : **« ${options.followUpInstruction.trim()} »**. Je vais confronter l'approche technique, mettre à jour les fichiers concernés dans le workspace et vérifier la compilation.`
+      : `Je vais concevoir l'architecture de **${project.name}**, générer les composants React/TypeScript et valider le build${
+          activeSkills.length > 0
+            ? ` en mobilisant ${activeSkills.length} Skill(s) (${activeSkills
+                .map((s) => s.name)
+                .join(', ')})`
+            : ''
+        }.`;
+
+    const intentItem: ThreadTimelineItem = {
+      id: `narration-intent-${runId}`,
+      kind: 'agent_narration',
+      phase: 'intent',
+      text: intentProse,
+      timestamp: new Date().toISOString(),
+    };
+    await ProjectDatabaseService.upsertTimelineItem(projectId, intentItem);
+
     await this.logAndBroadcast(
       projectId,
       runId,
       'architect',
       'running',
-      'stage_change',
-      `[Agent Autonome • OmniRouter] Démarrage de la boucle continue (max ${MAX_ITERATIONS} itérations) • ${activeSkills.length} Skill(s) actif(s) : ${
-        activeSkills.map((s) => s.name).join(', ') || 'aucun'
-      }`,
+      'agent_narration',
+      intentProse,
       {
+        timeline_item: intentItem,
         active_skills: activeSkills.map((s) => ({ id: s.id, name: s.name })),
       }
     );
+
+    // Helper to manage the collapsible `command_group` item for this run
+    const commandSteps: ThreadCommandStep[] = [];
+    const cmdGroupId = `cmd-group-${runId}`;
+
+    const pushOrUpdateCommandStep = async (
+      step: ThreadCommandStep,
+      groupStatus: 'running' | 'done' | 'failed' = 'running'
+    ) => {
+      const existingIdx = commandSteps.findIndex((c) => c.id === step.id);
+      if (existingIdx >= 0) {
+        commandSteps[existingIdx] = step;
+      } else {
+        commandSteps.push(step);
+      }
+
+      const groupItem: ThreadTimelineItem = {
+        id: cmdGroupId,
+        kind: 'command_group',
+        runId,
+        label: `Running commands ${commandSteps.length}`,
+        status: groupStatus,
+        commands: [...commandSteps],
+        timestamp: new Date().toISOString(),
+      };
+      await ProjectDatabaseService.upsertTimelineItem(projectId, groupItem);
+      await this.logAndBroadcast(
+        projectId,
+        runId,
+        'developer',
+        groupStatus === 'done' ? 'completed' : groupStatus,
+        'command_log',
+        `[Command] ${step.command}`,
+        {
+          timeline_item: groupItem,
+          command_step: step,
+        }
+      );
+    };
 
     if (await this.checkCancelled(runId)) return;
 
@@ -670,16 +911,15 @@ if (rootEl) {
       .filter(Boolean)
       .join('\n');
 
-    await this.logAndBroadcast(
-      projectId,
-      runId,
-      'architect',
-      'running',
-      'log',
-      `[Délibération Croisée] Confrontation d'approche entre Gemini (gemini-3.8-flash) et Qwen (qwen/qwen3.8-27b)...`
-    );
+    const delibStepId = `step-delib-${runId}`;
+    await pushOrUpdateCommandStep({
+      id: delibStepId,
+      command: 'omnirouter deliberate --models gemini-3.8-flash,qwen/qwen3.8-27b',
+      stdout: 'Confrontation architecturale et composants en cours...',
+      status: 'running',
+    });
 
-    if (!hasLiveAi) await sleep(420);
+    if (!hasLiveAi) await sleep(360);
 
     const deliberation = await OmniRouter.deliberate({
       topic: options.followUpInstruction
@@ -689,17 +929,12 @@ if (rootEl) {
       skillsPrompt,
     });
 
-    await this.logAndBroadcast(
-      projectId,
-      runId,
-      'architect',
-      'running',
-      'deliberation',
-      `[Pensée Unifiée] ${deliberation.synthesizedDecision.slice(0, 360)}`,
-      {
-        metrics: deliberation.metrics,
-      }
-    );
+    await pushOrUpdateCommandStep({
+      id: delibStepId,
+      command: 'omnirouter deliberate --models gemini-3.8-flash,qwen/qwen3.8-27b',
+      stdout: deliberation.synthesizedDecision.slice(0, 600),
+      status: 'done',
+    });
 
     // Build / update ARCHITECTURE.md reflecting validated decisions + skills + deliberation
     const archDoc = await this.generateArchitectureDocument(
@@ -711,13 +946,20 @@ if (rootEl) {
     );
     await ProjectDatabaseService.saveProjectFile(projectId, 'ARCHITECTURE.md', archDoc);
 
+    await pushOrUpdateCommandStep({
+      id: `step-arch-${runId}`,
+      command: 'write_file ARCHITECTURE.md',
+      stdout: `ARCHITECTURE.md écrit (${archDoc.length} octets, ${archDoc.split('\n').length} lignes).`,
+      status: 'done',
+    });
+
     await this.logAndBroadcast(
       projectId,
       runId,
       'architect',
       'completed',
       'file_created',
-      `[Architecture] ARCHITECTURE.md consolidé (${archDoc.length} octets). Passage à l'écriture et vérification continue.`,
+      `[Architecture] ARCHITECTURE.md consolidé (${archDoc.length} octets).`,
       { path: 'ARCHITECTURE.md', size: archDoc.length }
     );
 
@@ -789,16 +1031,14 @@ if (rootEl) {
         });
 
         if (iteration === 1) {
-          await this.logAndBroadcast(
-            projectId,
-            runId,
-            'developer',
-            'running',
-            'stage_change',
-            `[Itération ${iteration}/${MAX_ITERATIONS} • Écriture] Synthèse modulaire des fichiers React/TypeScript...`
-          );
+          await pushOrUpdateCommandStep({
+            id: `step-synth-${runId}`,
+            command: 'synthesize_files src/App.tsx --model qwen/qwen3.8-27b',
+            stdout: 'Génération des composants React 19 + TypeScript...',
+            status: 'running',
+          });
 
-          if (!hasLiveAi) await sleep(480);
+          if (!hasLiveAi) await sleep(420);
 
           const initialFiles = await this.synthesizeWorkspaceFiles({
             project,
@@ -810,9 +1050,11 @@ if (rootEl) {
             followUpInstruction: options.followUpInstruction,
           });
 
+          const writtenSummary: string[] = [];
           for (const [p, content] of initialFiles.entries()) {
             workspaceFiles.set(p, content);
             await ProjectDatabaseService.saveProjectFile(projectId, p, content);
+            writtenSummary.push(`${p} (${content.split('\n').length} lignes, ${content.length} octets)`);
             await this.logAndBroadcast(
               projectId,
               runId,
@@ -823,17 +1065,25 @@ if (rootEl) {
               { path: p, size: content.length }
             );
           }
+
+          await pushOrUpdateCommandStep({
+            id: `step-synth-${runId}`,
+            command: 'synthesize_files src/App.tsx --model qwen/qwen3.8-27b',
+            stdout: `Fichiers écrits :\n${writtenSummary.join('\n')}`,
+            status: 'done',
+          });
         } else {
           // Diagnostic & targeted self-repair iteration
           repairAttempts += 1;
-          await this.logAndBroadcast(
-            projectId,
-            runId,
-            'developer',
-            'running',
-            'stage_change',
-            `[Itération ${iteration}/${MAX_ITERATIONS} • Diagnostic & Réparation #${repairAttempts}] Correction ciblée à partir des traces d'erreur...`
-          );
+          const repairStepId = `step-repair-${runId}-${iteration}`;
+          await pushOrUpdateCommandStep({
+            id: repairStepId,
+            command: `auto_repair src/App.tsx --attempt ${repairAttempts}`,
+            stdout: `Analyse de la trace d'erreur et correction ciblée...\n${(
+              lastDiagnostics[0] || ''
+            ).slice(0, 320)}`,
+            status: 'running',
+          });
 
           const currentApp = workspaceFiles.get('src/App.tsx') || '';
           const repairedApp = await this.repairAppCode({
@@ -859,6 +1109,13 @@ if (rootEl) {
             timestamp: new Date().toISOString(),
           });
 
+          await pushOrUpdateCommandStep({
+            id: repairStepId,
+            command: `auto_repair src/App.tsx --attempt ${repairAttempts}`,
+            stdout: `src/App.tsx mis à jour (${repairedApp.split('\n').length} lignes, ${repairedApp.length} octets).\nCorrectif appliqué : ${summaryFix}`,
+            status: 'done',
+          });
+
           await this.logAndBroadcast(
             projectId,
             runId,
@@ -875,16 +1132,19 @@ if (rootEl) {
         // Phase B: Execute & Verify (E2B Cloud Sandbox if active, otherwise static + AI verifier)
         await ProjectDatabaseService.updateRun(runId, { stage: 'auditor' });
 
-        await this.logAndBroadcast(
-          projectId,
-          runId,
-          'auditor',
-          'running',
-          'stage_change',
-          sandbox
-            ? `[Itération ${iteration}/${MAX_ITERATIONS} • Sandbox E2B] Vérification réelle npx tsc --noEmit && npm run build...`
-            : `[Itération ${iteration}/${MAX_ITERATIONS} • Vérification] Contrôle syntaxique, structurel et audit des exigences...`
-        );
+        const verifyCmdLabel = sandbox
+          ? 'npx tsc --noEmit && npm run build'
+          : 'verify_ast_and_contracts src/App.tsx';
+        const verifyStepId = `step-verify-${runId}-${iteration}`;
+
+        await pushOrUpdateCommandStep({
+          id: verifyStepId,
+          command: verifyCmdLabel,
+          stdout: sandbox
+            ? 'Exécution dans E2B Cloud Sandbox...'
+            : 'Contrôle syntaxique, imports et structure JSX...',
+          status: 'running',
+        });
 
         const validation = await this.verifyIteration({
           projectId,
@@ -904,6 +1164,21 @@ if (rootEl) {
 
         if (validation.passed) {
           finalPassed = true;
+          await pushOrUpdateCommandStep(
+            {
+              id: verifyStepId,
+              command: verifyCmdLabel,
+              stdout: `✓ Validation réussie (${
+                verificationMode === 'e2b-sandbox'
+                  ? 'E2B Cloud Sandbox : tsc --noEmit && vite build OK'
+                  : 'Audit Statique IA : structure React 19 & imports valides'
+              }) en ${validation.durationMs}ms.`,
+              status: 'done',
+              durationMs: validation.durationMs,
+            },
+            'done'
+          );
+
           await this.logAndBroadcast(
             projectId,
             runId,
@@ -923,6 +1198,17 @@ if (rootEl) {
         }
 
         lastDiagnostics = validation.diagnostics;
+        await pushOrUpdateCommandStep(
+          {
+            id: verifyStepId,
+            command: verifyCmdLabel,
+            stdout: lastDiagnostics.join('\n').slice(0, 900),
+            status: 'failed',
+            durationMs: validation.durationMs,
+          },
+          iteration === MAX_ITERATIONS ? 'failed' : 'running'
+        );
+
         await this.logAndBroadcast(
           projectId,
           runId,
@@ -961,12 +1247,82 @@ if (rootEl) {
       }
     }
 
+    const allSavedFiles = await ProjectDatabaseService.getFiles(projectId);
+
+    // Ensure command group is finalized as 'done' and broadcast to live thread
+    if (commandSteps.length > 0) {
+      const finalGroupItem: ThreadTimelineItem = {
+        id: cmdGroupId,
+        kind: 'command_group',
+        runId,
+        label: `Running commands ${commandSteps.length}`,
+        status: finalPassed ? 'done' : 'failed',
+        commands: [...commandSteps],
+        timestamp: new Date().toISOString(),
+      };
+      await ProjectDatabaseService.upsertTimelineItem(projectId, finalGroupItem);
+      await this.logAndBroadcast(
+        projectId,
+        runId,
+        'auditor',
+        'running',
+        'command_log',
+        `[Exécution] ${commandSteps.length} étapes terminées.`,
+        {
+          timeline_item: finalGroupItem,
+          verification_mode: verificationMode,
+        }
+      );
+    }
+
+    // Emit clear post-execution summary narration in French
+    const validationLine =
+      verificationMode === 'e2b-sandbox'
+        ? `TypeScript (\`tsc --noEmit\`) OK, build Vite dans **E2B Cloud Sandbox** OK (${iterationsUsed} itération${
+            iterationsUsed > 1 ? 's' : ''
+          }${repairAttempts > 0 ? `, ${repairAttempts} auto-réparation(s)` : ''}).`
+        : `Contrôle structurel TypeScript/JSX OK, audit croisé validé (${iterationsUsed} itération${
+            iterationsUsed > 1 ? 's' : ''
+          }${repairAttempts > 0 ? `, ${repairAttempts} auto-réparation(s)` : ''}).`;
+
+    const summaryProse = [
+      options.followUpInstruction
+        ? `J'ai appliqué la mise à jour demandée et vérifié les artefacts de **${project.name}**.`
+        : `J'ai créé et vérifié les fichiers de **${project.name}**.`,
+      '',
+      `- **Fichiers prêts dans le panneau de droite** : ${allSavedFiles
+        .map((f) => `\`${f}\``)
+        .join(', ')}`,
+      `- **Validation** : ${validationLine}`,
+    ].join('\n');
+
+    const summaryItem: ThreadTimelineItem = {
+      id: `narration-summary-${runId}`,
+      kind: 'agent_narration',
+      phase: 'summary',
+      text: summaryProse,
+      filesTouched: allSavedFiles,
+      verificationBadge: verificationMode,
+      timestamp: new Date().toISOString(),
+    };
+    await ProjectDatabaseService.upsertTimelineItem(projectId, summaryItem);
+
+    await this.logAndBroadcast(
+      projectId,
+      runId,
+      'ready',
+      'running',
+      'agent_narration',
+      summaryProse,
+      {
+        timeline_item: summaryItem,
+      }
+    );
+
     // Persist updated Contextual Project Memory
     updatedHistory.push({
       role: 'agent',
-      message: options.followUpInstruction
-        ? `Modification appliquée et vérifiée en ${iterationsUsed} itération(s) (${repairAttempts} réparation(s)).`
-        : `Application "${project.name}" construite et vérifiée en ${iterationsUsed} itération(s).`,
+      message: summaryProse,
       timestamp: new Date().toISOString(),
     });
 

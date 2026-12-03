@@ -20,6 +20,7 @@ import type {
   Skill,
   SkillActivationMode,
   SkillCapability,
+  ThreadTimelineItem,
 } from '../../types/index.ts';
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -1148,6 +1149,7 @@ export class ProjectDatabaseService {
       resolvedErrors: [],
       deliberationNotes: [],
       conversationHistory: [],
+      timeline: [],
       activeSkillIds: [],
       updatedAt: new Date().toISOString(),
     });
@@ -1227,6 +1229,26 @@ export class ProjectDatabaseService {
       },
       saveMem
     );
+  }
+
+  /**
+   * Append or update an item inside `memory.timeline` (capped to last 80 entries)
+   */
+  static async upsertTimelineItem(
+    projectId: string,
+    item: ThreadTimelineItem
+  ): Promise<ProjectMemory> {
+    const current = await this.getProjectMemory(projectId);
+    const list = [...(current.timeline || [])];
+    const idx = list.findIndex((existing) => existing.id === item.id);
+    if (idx >= 0) {
+      list[idx] = item;
+    } else {
+      list.push(item);
+    }
+    return this.saveProjectMemory(projectId, {
+      timeline: list.slice(-80),
+    });
   }
 
   // ---------------------------------------------------------------------------

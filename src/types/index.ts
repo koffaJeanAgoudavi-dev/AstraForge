@@ -151,6 +151,44 @@ export interface ConversationTurn {
   timestamp: string;
 }
 
+export type ThreadCommandStatus = 'running' | 'done' | 'failed';
+
+export interface ThreadCommandStep {
+  id: string;
+  command: string;
+  stdout: string;
+  status: ThreadCommandStatus;
+  durationMs?: number;
+}
+
+export type ThreadTimelineItem =
+  | {
+      id: string;
+      kind: 'user';
+      text: string;
+      timestamp: string;
+    }
+  | {
+      id: string;
+      kind: 'agent_narration';
+      phase?: 'intent' | 'summary' | 'answer';
+      text: string;
+      filesTouched?: string[];
+      verificationBadge?: VerificationMode;
+      timestamp: string;
+    }
+  | {
+      id: string;
+      kind: 'command_group';
+      runId?: number | null;
+      label: string;
+      status: ThreadCommandStatus;
+      commands: ThreadCommandStep[];
+      timestamp: string;
+    };
+
+export type WorkspaceChatMode = 'auto' | 'ask' | 'build';
+
 export interface ProjectMemory {
   projectId: string;
   contextSummary: string;
@@ -159,6 +197,7 @@ export interface ProjectMemory {
   resolvedErrors: ResolvedIssueEntry[];
   deliberationNotes: string[];
   conversationHistory: ConversationTurn[];
+  timeline?: ThreadTimelineItem[];
   activeSkillIds: string[];
   clarificationPlan?: ClarificationPlan;
   updatedAt: string;
