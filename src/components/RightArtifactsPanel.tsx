@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   FileCode2,
   FileText,
@@ -27,6 +27,7 @@ import {
   ReviewFindings,
   VerificationMode,
 } from '../types';
+import { buildWorkspacePreview } from '../services/previewBuilder';
 
 export type RightPanelTab = 'files' | 'preview' | 'audit';
 
@@ -143,6 +144,19 @@ export const RightArtifactsPanel: React.FC<RightArtifactsPanelProps> = ({
   const currentFile =
     (selectedFilePath && files.find((f) => f.path === selectedFilePath)) || null;
 
+  // Universal preview: a static index.html is rendered directly (with style.css and
+  // script.js injected from the workspace artefacts), a compiled React app keeps its
+  // pre-built bundle, and a Markdown document is rendered as a readable page.
+  const workspacePreview = useMemo(
+    () =>
+      buildWorkspacePreview(
+        files.map((file) => ({ path: file.path, content: file.content })),
+        previewHtml
+      ),
+    [files, previewHtml]
+  );
+  const previewDocument = workspacePreview.html;
+
   const handleCopy = (content: string) => {
     navigator.clipboard.writeText(content);
     setCopied(true);
@@ -237,7 +251,7 @@ export const RightArtifactsPanel: React.FC<RightArtifactsPanelProps> = ({
           >
             <Eye className="w-3.5 h-3.5" />
             <span>Aperçu</span>
-            {previewHtml && (
+            {previewDocument && (
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
             )}
           </button>
@@ -438,8 +452,19 @@ export const RightArtifactsPanel: React.FC<RightArtifactsPanelProps> = ({
       {activeTab === 'preview' && (
         <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
           <div className="px-3 py-2 bg-[#161615] border-b border-[#2e2e2d] flex items-center justify-between gap-2">
-            <span className="font-mono text-[11px] text-[#8e8e89] truncate">
-              sandbox://preview.astraforge.local
+            <span className="font-mono text-[11px] text-[#8e8e89] truncate" title={workspacePreview.label}>
+              {workspacePreview.sourcePath
+                ? `sandbox://preview.astraforge.local/${workspacePreview.sourcePath}`
+                : 'sandbox://preview.astraforge.local'}
+              <span className="ml-2 text-[#6e6e69] hidden sm:inline">
+                {workspacePreview.mode === 'static-html'
+                  ? 'HTML statique'
+                  : workspacePreview.mode === 'react-bundle'
+                  ? 'React compilé'
+                  : workspacePreview.mode === 'document'
+                  ? 'Document'
+                  : ''}
+              </span>
             </span>
             <div className="flex items-center gap-1.5 shrink-0">
               <div className="inline-flex items-center bg-[#1e1e1d] border border-[#2e2e2d] rounded-md p-0.5">
@@ -480,7 +505,7 @@ export const RightArtifactsPanel: React.FC<RightArtifactsPanelProps> = ({
           </div>
 
           <div className="flex-1 p-3 bg-[#141413] flex justify-center overflow-auto">
-            {previewHtml ? (
+            {previewDocument ? (
               <div
                 className={`w-full bg-white rounded-xl overflow-hidden border border-[#2e2e2d] transition-all ${
                   deviceMode === 'mobile'
@@ -490,8 +515,8 @@ export const RightArtifactsPanel: React.FC<RightArtifactsPanelProps> = ({
               >
                 <iframe
                   key={previewRefreshKey}
-                  srcDoc={previewHtml}
-                  title="Aperçu interactif AstraForge"
+                  srcDoc={previewDocument}
+                  title={`Aperçu interactif AstraForge — ${workspacePreview.label}`}
                   sandbox="allow-scripts allow-forms allow-modals"
                   className="w-full h-full border-0"
                 />
@@ -502,6 +527,8 @@ export const RightArtifactsPanel: React.FC<RightArtifactsPanelProps> = ({
                 <p>
                   {isBuilding
                     ? 'Préparation de l’aperçu interactif en cours…'
+                    : files.length > 0
+                    ? 'Ce livrable n’a pas de rendu visuel direct (script, document ou build React requis).'
                     : 'L’aperçu en direct s’affichera dès la génération terminée.'}
                 </p>
               </div>

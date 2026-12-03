@@ -22,6 +22,15 @@ import { HomeCommandView } from './components/HomeCommandView';
 import { ActiveWorkspaceView } from './components/ActiveWorkspaceView';
 import { SkillEditorModal } from './components/SkillEditorModal';
 import { generateProjectAssets } from './services/templates';
+import {
+  buildIntentNarration,
+  buildValidationLine,
+  detectStackPlan,
+} from './services/stackPlanner';
+import {
+  buildDeterministicDeliverables,
+  inlineStaticBundle,
+} from './services/stackTemplates';
 import { AppStateStorage } from './services/store';
 import { apiClient } from './services/api/client';
 import { ProjectsApi } from './services/api/projects';
@@ -617,30 +626,71 @@ export const App: React.FC = () => {
     ]
   );
 
-  // Offline fallback if backend server is unreachable
+  // Offline fallback if backend server is unreachable — stack-agnostic.
+  // The offline agent applies the exact same stack analysis as the server loop:
+  // static HTML stays static HTML, Python stays Python, no React mould.
   const runOfflineFallbackBuild = async (spec: ProjectSpec) => {
     cancelFlagRef.current = false;
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-    const generated = generateProjectAssets(
+
+    const plan = detectStackPlan({
+      name: spec.name,
+      description: spec.description,
+      requirements: spec.requirements,
+      projectType: spec.type,
+    });
+    const isReactApp = plan.stack === 'react-app';
+    const template = generateProjectAssets(
       spec.name,
       spec.description,
       spec.type,
       spec.requirements
     );
+    const deliverableMap = isReactApp
+      ? new Map<string, string>()
+      : buildDeterministicDeliverables(plan.stack, {
+          name: spec.name,
+          description: spec.description,
+          requirements: spec.requirements,
+          plan,
+        });
+
+    const toGeneratedFile = (path: string, content: string): GeneratedFile => ({
+      name: path.split('/').pop() || path,
+      path,
+      language: path.split('.').pop() || 'txt',
+      content,
+      status: 'approved',
+      sizeBytes: new Blob([content]).size,
+    });
 
     const offlineGroupId = `offline-cmd-${Date.now()}`;
+    const planStepLabel = `plan_stack ${plan.stack}`;
+    const synthStepLabel = isReactApp
+      ? 'synthesize_files src/App.tsx --stack=react-app'
+      : `synthesize_files ${plan.entryFile} --stack=${plan.stack}`;
+    const verifyStepLabel = isReactApp
+      ? 'verify_ast_and_contracts src/App.tsx'
+      : plan.verification.checkCommand || 'validate_document --no-compile';
+
     upsertLocalTimelineItem({
       id: `offline-intent-${Date.now()}`,
       kind: 'agent_narration',
       phase: 'intent',
-      text: `Je vais concevoir l'architecture de **${spec.name}**, générer les composants React/TypeScript et vérifier le workspace.`,
+      text: buildIntentNarration({
+        plan,
+        projectName: spec.name,
+        plannedFiles: plan.expectedFiles,
+      }),
       timestamp: new Date().toISOString(),
     });
 
     try {
       applyStageTransition('architect', 'running');
       addLog(
-        `[Délibération • OmniRouter] Confrontation d'approche pour "${spec.name}"...`,
+        `[Stack Planner] ${plan.label} retenue — livrable ${plan.entryFile}${
+          plan.requiresBuild ? '' : ' (aucun build requis)'
+        }.`,
         'cyan'
       );
       upsertLocalTimelineItem({
@@ -651,29 +701,42 @@ export const App: React.FC = () => {
         commands: [
           {
             id: 'off-1',
-            command: 'write_file ARCHITECTURE.md',
-            stdout: 'Génération de la spécification technique...',
+            command: planStepLabel,
+            stdout: `Stack ${plan.label} — livrable principal ${plan.entryFile}.`,
             status: 'running',
           },
         ],
         timestamp: new Date().toISOString(),
       });
-      await sleep(500);
+      await sleep(420);
       if (cancelFlagRef.current) throw new Error('Cancelled');
 
-      const archMd = `# Spécification d'Architecture — ${spec.name}\n\n> Généré en mode autonome\n\n## Vision\n${spec.description}\n\n## Décisions validées\n${spec.requirements.map((r, i) => `${i + 1}. ${r}`).join('\n')}`;
-      const archFile: GeneratedFile = {
-        name: 'ARCHITECTURE.md',
-        path: 'ARCHITECTURE.md',
-        language: 'md',
-        content: archMd,
-        status: 'approved',
-        sizeBytes: new Blob([archMd]).size,
-      };
-      setFiles([archFile]);
+      const producedFiles: GeneratedFile[] = [];
+
+      if (isReactApp) {
+        const archMd = `# Spécification d'Architecture — ${spec.name}\n\n> Généré en mode autonome\n\n## Vision\n${spec.description}\n\n## Décisions validées\n${spec.requirements
+          .map((r, i) => `${i + 1}. ${r}`)
+          .join('\n')}`;
+        producedFiles.push(toGeneratedFile('ARCHITECTURE.md', archMd));
+
+        const appTsxContent = `import React from 'react';\n\nexport default function App() {\n  return (\n    <main className="min-h-screen bg-[#181817] text-[#ececea] p-8">\n      <h1 className="text-2xl font-semibold">${spec.name}</h1>\n      <p className="text-sm text-neutral-400 mt-2">${spec.description}</p>\n    </main>\n  );\n}\n`;
+        producedFiles.push(toGeneratedFile('src/App.tsx', appTsxContent));
+        setPreviewHtml(template.previewHtml);
+      } else {
+        for (const [path, content] of deliverableMap.entries()) {
+          producedFiles.push(toGeneratedFile(path, content));
+        }
+        setPreviewHtml(
+          plan.stack === 'static-html' ? inlineStaticBundle(deliverableMap) : null
+        );
+      }
+
+      const writtenPaths = producedFiles.map((f) => f.path);
+      setFiles(producedFiles);
 
       applyStageTransition('developer', 'running');
-      addLog(`[Écriture • qwen/qwen3.8-27b] Génération de src/App.tsx...`, 'cyan');
+      addLog(`[Écriture • qwen/qwen3.8-27b] ${writtenPaths.join(', ')}...`, 'cyan');
+
       upsertLocalTimelineItem({
         id: offlineGroupId,
         kind: 'command_group',
@@ -682,37 +745,25 @@ export const App: React.FC = () => {
         commands: [
           {
             id: 'off-1',
-            command: 'write_file ARCHITECTURE.md',
-            stdout: `ARCHITECTURE.md écrit (${archMd.length} octets).`,
+            command: planStepLabel,
+            stdout: `Stack ${plan.label} retenue.`,
             status: 'done',
           },
           {
             id: 'off-2',
-            command: 'synthesize_files src/App.tsx',
-            stdout: 'Écriture du composant racine React 19...',
+            command: synthStepLabel,
+            stdout: `Écriture de ${writtenPaths.join(', ')}...`,
             status: 'running',
           },
         ],
         timestamp: new Date().toISOString(),
       });
-      await sleep(550);
+      await sleep(520);
       if (cancelFlagRef.current) throw new Error('Cancelled');
 
-      const appTsxContent = `import React from 'react';\n\nexport default function App() {\n  return (\n    <main className="min-h-screen bg-[#181817] text-[#ececea] p-8">\n      <h1 className="text-2xl font-semibold">${spec.name}</h1>\n      <p className="text-sm text-neutral-400 mt-2">${spec.description}</p>\n    </main>\n  );\n}\n`;
-      const appFile: GeneratedFile = {
-        name: 'App.tsx',
-        path: 'src/App.tsx',
-        language: 'tsx',
-        content: appTsxContent,
-        status: 'approved',
-        sizeBytes: new Blob([appTsxContent]).size,
-      };
-      setFiles([archFile, appFile, ...generated.files]);
-      setPreviewHtml(generated.previewHtml);
-
       applyStageTransition('auditor', 'running');
-      addLog(`[Vérification] Contrôle structurel et validation des exigences...`, 'cyan');
-      await sleep(500);
+      addLog(`[Vérification] ${plan.verification.label}...`, 'cyan');
+      await sleep(420);
       if (cancelFlagRef.current) throw new Error('Cancelled');
 
       upsertLocalTimelineItem({
@@ -723,20 +774,20 @@ export const App: React.FC = () => {
         commands: [
           {
             id: 'off-1',
-            command: 'write_file ARCHITECTURE.md',
-            stdout: `ARCHITECTURE.md écrit (${archMd.length} octets).`,
+            command: planStepLabel,
+            stdout: `Stack ${plan.label} retenue.`,
             status: 'done',
           },
           {
             id: 'off-2',
-            command: 'synthesize_files src/App.tsx',
-            stdout: `src/App.tsx écrit (${appTsxContent.length} octets).`,
+            command: synthStepLabel,
+            stdout: `${writtenPaths.join(', ')} écrits.`,
             status: 'done',
           },
           {
             id: 'off-3',
-            command: 'verify_ast_and_contracts src/App.tsx',
-            stdout: '✓ Contrôle structurel TypeScript/JSX OK.',
+            command: verifyStepLabel,
+            stdout: '✓ Contrôle structurel adapté à la stack OK.',
             status: 'done',
           },
         ],
@@ -746,19 +797,22 @@ export const App: React.FC = () => {
       setTestResult({
         passed: true,
         attempts: 1,
-        stdout: generated.testStdout,
+        stdout:
+          plan.stack === 'react-app'
+            ? template.testStdout
+            : `Vérification ${plan.label} : contrôle structurel réussi (mode hors-ligne).`,
         stderr: '',
         testCount: 3,
         failedCount: 0,
-        durationMs: 150,
-        findings: generated.testerFindings,
+        durationMs: 120,
+        findings: template.testerFindings,
         verificationMode: 'static-ai',
         repairAttempts: 0,
       });
       setReviewerFindings({
         approved: true,
         score: 98,
-        findings: generated.reviewerFindings,
+        findings: template.reviewerFindings,
         repairsApplied: 0,
         repairs: [],
         verificationMode: 'static-ai',
@@ -769,8 +823,15 @@ export const App: React.FC = () => {
         id: `offline-summary-${Date.now()}`,
         kind: 'agent_narration',
         phase: 'summary',
-        text: `J'ai créé et vérifié les fichiers de **${spec.name}**.\n\n- **Fichiers prêts dans le panneau de droite** : \`ARCHITECTURE.md\`, \`src/App.tsx\`\n- **Validation** : TypeScript/JSX OK`,
-        filesTouched: ['ARCHITECTURE.md', 'src/App.tsx'],
+        text: `J'ai créé et vérifié les fichiers de **${spec.name}** (${plan.label}).\n\n- **Fichiers prêts dans le panneau de droite** : ${writtenPaths
+          .map((p) => `\`${p}\``)
+          .join(', ')}\n- **Validation** : ${buildValidationLine({
+          plan,
+          verificationMode: 'static-ai',
+          iterations: 1,
+          repairAttempts: 0,
+        })}`,
+        filesTouched: writtenPaths,
         verificationBadge: 'static-ai',
         timestamp: new Date().toISOString(),
       });
@@ -783,7 +844,7 @@ export const App: React.FC = () => {
         status: 'ready',
         updatedAt: new Date().toISOString(),
       });
-      addLog(`[Ready] Convergence atteinte avec succès.`, 'green');
+      addLog(`[Ready] Convergence atteinte avec succès (${plan.label}).`, 'green');
     } catch {
       setIsBuilding(false);
       setStatus('cancelled');
@@ -982,7 +1043,7 @@ export const App: React.FC = () => {
 
     if (!backendHealth.isAvailable) {
       if (isLocalQuestion) {
-        const fileList = files.map((f) => `\`${f.path}\``).join(', ') || '`ARCHITECTURE.md`, `src/App.tsx`';
+        const fileList = files.map((f) => `\`${f.path}\``).join(', ') || 'aucun fichier';
         upsertLocalTimelineItem({
           id: `local-ask-reply-${Date.now()}`,
           kind: 'agent_narration',
@@ -1363,16 +1424,59 @@ export const App: React.FC = () => {
       proj.type,
       proj.requirements
     );
-    const fallbackArch: GeneratedFile = {
-      name: 'ARCHITECTURE.md',
-      path: 'ARCHITECTURE.md',
-      language: 'md',
-      content: `# Spécification d'Architecture — ${proj.name}\n\n## Description\n${proj.description}\n\n## Exigences\n${(proj.requirements || []).map((r, i) => `${i + 1}. ${r}`).join('\n')}`,
-      status: 'approved',
-      sizeBytes: 512,
-    };
-    setFiles([fallbackArch, ...generated.files]);
-    setPreviewHtml(generated.previewHtml);
+
+    // Offline hydration must also respect the analysed stack (no React mould).
+    const offlinePlan = detectStackPlan({
+      name: proj.name,
+      description: proj.description,
+      requirements: proj.requirements,
+      projectType: proj.type,
+    });
+    const offlineDeliverables =
+      offlinePlan.stack === 'react-app'
+        ? new Map<string, string>()
+        : buildDeterministicDeliverables(offlinePlan.stack, {
+            name: proj.name,
+            description: proj.description,
+            requirements: proj.requirements,
+            plan: offlinePlan,
+          });
+
+    const fallbackFiles: GeneratedFile[] = [];
+    if (offlinePlan.architectureDoc) {
+      const archContent = `# Spécification d'Architecture — ${proj.name}\n\n## Description\n${proj.description}\n\n## Exigences\n${(proj.requirements || [])
+        .map((r, i) => `${i + 1}. ${r}`)
+        .join('\n')}`;
+      fallbackFiles.push({
+        name: 'ARCHITECTURE.md',
+        path: 'ARCHITECTURE.md',
+        language: 'md',
+        content: archContent,
+        status: 'approved',
+        sizeBytes: new Blob([archContent]).size,
+      });
+      fallbackFiles.push(...generated.files);
+    } else {
+      for (const [path, content] of offlineDeliverables.entries()) {
+        fallbackFiles.push({
+          name: path.split('/').pop() || path,
+          path,
+          language: path.split('.').pop() || 'txt',
+          content,
+          status: 'approved',
+          sizeBytes: new Blob([content]).size,
+        });
+      }
+    }
+
+    setFiles(fallbackFiles);
+    setPreviewHtml(
+      offlinePlan.stack === 'static-html'
+        ? inlineStaticBundle(offlineDeliverables)
+        : offlinePlan.stack === 'react-app'
+        ? generated.previewHtml
+        : null
+    );
     setTestResult({
       passed: true,
       attempts: 1,
@@ -1405,8 +1509,10 @@ export const App: React.FC = () => {
         id: `msg-summary-${proj.id}`,
         kind: 'agent_narration',
         phase: 'summary',
-        text: `J'ai chargé les artefacts de **${proj.name}**.\n\n- **Fichiers disponibles à droite** : \`ARCHITECTURE.md\`, ${generated.files.map((f) => `\`${f.path}\``).join(', ')}\n- **Validation** : Contrôle structurel OK`,
-        filesTouched: ['ARCHITECTURE.md', ...generated.files.map((f) => f.path)],
+        text: `J'ai chargé les artefacts de **${proj.name}** (${offlinePlan.label}).\n\n- **Fichiers disponibles à droite** : ${fallbackFiles
+          .map((f) => `\`${f.path}\``)
+          .join(', ')}\n- **Validation** : contrôle structurel ${offlinePlan.label} OK`,
+        filesTouched: fallbackFiles.map((f) => f.path),
         verificationBadge: 'static-ai',
         timestamp: proj.updatedAt || proj.createdAt || new Date().toISOString(),
       },

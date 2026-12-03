@@ -2,6 +2,16 @@ import { Sandbox, CommandExitError } from '@e2b/code-interpreter';
 import { ProjectDatabaseService } from './projectService.ts';
 import { OmniRouter } from './omniRouter.ts';
 import { generateProjectAssets } from '../../services/templates.ts';
+import {
+  buildIntentNarration,
+  buildValidationLine,
+  detectStackPlan,
+  parseFileBlocks,
+  resolveWorkspacePlan,
+  stripCodeFences,
+  type StackPlan,
+} from '../../services/stackPlanner.ts';
+import { buildDeterministicDeliverables } from '../../services/stackTemplates.ts';
 import type {
   ClarificationOption,
   ClarificationPlan,
@@ -157,6 +167,111 @@ interface CodeValidationOutcome {
   durationMs: number;
 }
 
+/**
+ * Fast static-HTML validator executed inside E2B (< 2 s, no `npm install`).
+ * It checks doctype, unbalanced structural tags, inline `<script>` syntax and
+ * local resource references (`style.css`, `script.js`, images…).
+ */
+export const STATIC_HTML_CHECK_SCRIPT = `#!/usr/bin/env node
+'use strict';
+const { readFileSync, existsSync, readdirSync } = require('node:fs');
+const { join, dirname } = require('node:path');
+
+const root = process.argv[2] || process.cwd();
+const entry = process.argv[3] || 'index.html';
+const entryPath = join(root, entry);
+const issues = [];
+
+if (!existsSync(entryPath)) {
+  console.error('index.html introuvable dans le workspace E2B.');
+  process.exit(1);
+}
+
+const html = readFileSync(entryPath, 'utf8');
+if (!/<html[\\s>]/i.test(html) || !/<!doctype\\s+html/i.test(html)) {
+  issues.push('Document HTML incomplet : <!DOCTYPE html> ou <html> manquant.');
+}
+if (!/<body[\\s>]/i.test(html) || !/<\\/body>/i.test(html)) {
+  issues.push('Balise <body> non ouverte ou non fermée.');
+}
+
+const tracked = ['div', 'section', 'header', 'footer', 'main', 'nav', 'form', 'ul', 'ol', 'table', 'article', 'aside'];
+const voidTags = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'source', 'track', 'wbr', 'area', 'base', 'col', 'embed', 'param']);
+
+const counts = new Map();
+const tagRegex = /<\\/?([a-zA-Z][a-zA-Z0-9-]*)\\b[^>]*?(\\/?)>/g;
+let match;
+while ((match = tagRegex.exec(html)) !== null) {
+  const name = match[1].toLowerCase();
+  if (!tracked.includes(name) || voidTags.has(name)) continue;
+  const closing = /^<\\//.test(match[0]);
+  const selfClosing = match[2] === '/';
+  if (selfClosing) continue;
+  counts.set(name, (counts.get(name) || 0) + (closing ? -1 : 1));
+}
+for (const [tag, delta] of counts.entries()) {
+  if (delta !== 0) {
+    issues.push('Balise <' + tag + '> déséquilibrée (' + (delta > 0 ? 'non fermée' : 'fermeture orpheline') + ').');
+  }
+}
+
+const inlineScriptRegex = /<script(?![^>]*\\bsrc=)[^>]*>([\\s\\S]*?)<\\/script>/gi;
+let scriptMatch;
+let scriptIndex = 0;
+while ((scriptMatch = inlineScriptRegex.exec(html)) !== null) {
+  scriptIndex += 1;
+  const code = scriptMatch[1].trim();
+  if (!code) continue;
+  try {
+    new Function(code);
+  } catch (err) {
+    issues.push('Erreur de syntaxe dans le <script> inline #' + scriptIndex + ' : ' + err.message);
+  }
+}
+
+const resourceRegex = /(?:src|href)=["'](?!https?:|data:|mailto:|tel:|#|\\/\\/)([^"']+)["']/gi;
+let resMatch;
+const checked = new Set();
+while ((resMatch = resourceRegex.exec(html)) !== null) {
+  const ref = resMatch[1].split('?')[0].split('#')[0];
+  if (!ref || checked.has(ref)) continue;
+  checked.add(ref);
+  const target = join(dirname(entryPath), ref);
+  if (!existsSync(target)) {
+    issues.push('Ressource locale introuvable : ' + ref);
+  }
+}
+
+// Validate external JS/CSS files referenced by the page
+const externalScripts = [...html.matchAll(/<script[^>]*\\bsrc=["']([^"']+)["']/gi)].map((m) => m[1]);
+for (const src of externalScripts) {
+  if (/^(https?:)?\\/\\//.test(src)) continue;
+  const file = join(dirname(entryPath), src.split('?')[0]);
+  if (!existsSync(file) || !/\\.(m?js|cjs)$/i.test(file)) continue;
+  try {
+    require('node:child_process').execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
+  } catch (err) {
+    const detail = (err.stderr && err.stderr.toString().trim().split('\\n').slice(0, 3).join(' ')) || err.message;
+    issues.push('Syntaxe JavaScript invalide dans ' + src + ' : ' + detail);
+  }
+}
+
+// Report workspace inventory to help the agent repair missing assets
+const inventory = readdirSync(root, { withFileTypes: true })
+  .filter((d) => d.isFile())
+  .map((d) => d.name)
+  .join(', ');
+
+if (issues.length > 0) {
+  console.error(issues.join('\\n'));
+  console.error('Fichiers présents : ' + inventory);
+  process.exit(1);
+}
+
+console.log('HTML/JS valide — ' + inventory);
+process.exit(0);
+`;
+
 export class BuildOrchestrator {
   private static cleanCodeBlock(raw: string): string {
     return raw
@@ -299,28 +414,64 @@ Utilise uniquement ces catégories : "Architecture", "Fonctionnalité", "UI / UX
       params.type === 'app' ||
       /api|agent|webhook|console|gateway|workflow/i.test(params.description);
 
+    // The scoping checklist follows the stack the planner would choose, instead of
+    // assuming every project is a React application.
+    const clarificationPlan = detectStackPlan({
+      name: params.name,
+      description: params.description,
+      requirements: params.requirements,
+      projectType: params.type,
+    });
+
+    const architectureLabel =
+      clarificationPlan.stack === 'static-html'
+        ? 'Structure HTML5 sémantique en sections découplées + CSS moderne et JS natif'
+        : clarificationPlan.stack === 'python-script'
+        ? 'Modules Python 3 typés, fonctions pures et point d’entrée CLI'
+        : clarificationPlan.stack === 'node-script'
+        ? 'Script Node.js natif modularisé (aucune dépendance) et gestion d’erreurs explicite'
+        : clarificationPlan.stack === 'document'
+        ? 'Plan de rédaction structuré (contexte, points clés, livrables, prochaines étapes)'
+        : isSaaS
+        ? 'Store réactif typé avec métriques calculées (useMemo) et filtres combinés'
+        : isAgentOrApi
+        ? 'File d’exécution asynchrone simulée avec journal d’événements typé'
+        : 'Architecture modulaire React 19 en sections découplées et typage strict';
+
+    const interactionLabel =
+      clarificationPlan.stack === 'document'
+        ? 'Contenu directement exploitable (copier/coller) sans dépendance technique'
+        : 'Simulateur / configurateur interactif intégré avec formulaire validé côté client';
+
+    const qualityLabel =
+      clarificationPlan.stack === 'static-html'
+        ? 'Validation HTML/JS native (balises fermées, scripts, ressources) et auto-réparation continue'
+        : clarificationPlan.stack === 'python-script'
+        ? 'Compilation Python (python3 -m py_compile) et auto-réparation continue (jusqu’à 6 cycles)'
+        : clarificationPlan.stack === 'node-script'
+        ? 'Contrôle syntaxique Node (node --check) et auto-réparation continue (jusqu’à 6 cycles)'
+        : clarificationPlan.stack === 'document'
+        ? 'Relecture structurelle du document (aucune compilation) et ajustements ciblés'
+        : 'Vérification stricte TypeScript & auto-réparation continue (jusqu’à 6 cycles)';
+
     const options: ClarificationOption[] = [
       {
         id: 'opt-state-engine',
         category: 'Architecture',
-        label: isSaaS
-          ? 'Store réactif typé avec métriques calculées (useMemo) et filtres combinés'
-          : isAgentOrApi
-          ? 'File d’exécution asynchrone simulée avec journal d’événements typé'
-          : 'Architecture modulaire React 19 en sections découplées et typage strict',
+        label: architectureLabel,
         description:
-          'Garantit des transitions fluides sans re-renders inutiles et une maintenabilité immédiate du code généré.',
+          'Garantit une base maintenable, cohérente avec la stack réellement demandée, sans dépendance inutile.',
         recommended: true,
         checked: true,
       },
       {
         id: 'opt-interactive-crud',
         category: 'Fonctionnalité',
-        label: isSaaS
+        label: isSaaS && clarificationPlan.stack === 'react-app'
           ? 'Création, filtrage temps réel et bascule de statut en un clic sur les entrées'
-          : isAgentOrApi
+          : isAgentOrApi && clarificationPlan.stack !== 'document'
           ? 'Déclenchement interactif de payloads JSON avec inspecteur de réponse détaillé'
-          : 'Simulateur / configurateur interactif intégré avec formulaire validé côté client',
+          : interactionLabel,
         description:
           'Livre une application immédiatement fonctionnelle et testable plutôt qu’une maquette statique.',
         recommended: true,
@@ -356,9 +507,8 @@ Utilise uniquement ces catégories : "Architecture", "Fonctionnalité", "UI / UX
       {
         id: 'opt-strict-sandbox-guard',
         category: 'Qualité & Sandbox',
-        label: 'Vérification stricte TypeScript & auto-réparation continue (jusqu’à 6 cycles)',
-        description:
-          'Contrôle tous les imports, types JSX et compile dans E2B Cloud Sandbox (si configuré) avant livraison.',
+        label: qualityLabel,
+        description: `Contrôle ${clarificationPlan.label} dans E2B Cloud Sandbox (si configuré) avant livraison, sans étape de build superflue.`,
         recommended: true,
         checked: true,
       },
@@ -366,7 +516,7 @@ Utilise uniquement ces catégories : "Architecture", "Fonctionnalité", "UI / UX
 
     const plan: ClarificationPlan = {
       projectId: params.projectId,
-      summary: `Approche recommandée pour "${params.name}" : application React 19 + TypeScript autonome, interactive dès le premier rendu et vérifiée par boucle continue.`,
+      summary: `Approche recommandée pour "${params.name}" : ${clarificationPlan.label}, livrable principal \`${clarificationPlan.entryFile}\`, vérifié par boucle autonome continue${clarificationPlan.requiresBuild ? ' avec build compilé' : ' sans étape de build'}.`,
       options,
       customNotes: '',
       generatedBy: 'OmniRouter Autonomous Planner',
@@ -432,12 +582,26 @@ Utilise uniquement ces catégories : "Architecture", "Fonctionnalité", "UI / UX
     };
 
     const memory = await ProjectDatabaseService.getProjectMemory(params.projectId);
-    const archContent =
-      (await ProjectDatabaseService.getFileContent(params.projectId, 'ARCHITECTURE.md')) ||
-      '';
-    const appContent =
-      (await ProjectDatabaseService.getFileContent(params.projectId, 'src/App.tsx')) || '';
     const filesList = await ProjectDatabaseService.getFiles(params.projectId);
+    const questionPlan = resolveWorkspacePlan(filesList, detectStackPlan({
+      name: project.name,
+      description: project.description,
+      requirements: project.requirements || [],
+      projectType: project.type,
+    }));
+
+    // Summarise the real artefacts of the workspace (whatever the stack).
+    const artefactExcerpts: string[] = [];
+    for (const path of filesList.slice(0, 4)) {
+      try {
+        const content = await ProjectDatabaseService.getFileContent(params.projectId, path);
+        if (content) artefactExcerpts.push(`--- ${path} ---\n${content.slice(0, 1800)}`);
+      } catch {
+        // ignore unreadable artefacts
+      }
+    }
+    const workspaceDigest =
+      artefactExcerpts.join('\n\n') || 'Aucun fichier généré pour le moment.';
 
     const nowUserIso = new Date().toISOString();
     const userItem: ThreadTimelineItem = {
@@ -465,16 +629,15 @@ Utilise uniquement ces catégories : "Architecture", "Fonctionnalité", "UI / UX
           .filter(Boolean)
           .join('\n\n'),
         userPrompt: `Projet : ${project.name} (${project.type})
+Stack utilisée : ${questionPlan.label} — livrable principal \`${questionPlan.entryFile}\`
 Description : ${project.description}
 Décisions validées : ${(memory.validatedDecisions || []).join(' ; ') || 'Standard'}
 Fichiers présents : ${filesList.join(', ') || 'Aucun fichier généré pour le moment'}
 
-Extrait ARCHITECTURE.md :
-${archContent.slice(0, 1800)}
+Extraits des artefacts du workspace :
+${workspaceDigest}
 
-Extrait src/App.tsx :
-${appContent.slice(0, 2600)}
-
+Réponds en tenant compte de la stack réellement générée (ne parle pas de React si le livrable est du HTML statique, un script Python ou un document).
 Question de l'utilisateur :
 ${params.question}`,
         temperature: 0.25,
@@ -494,7 +657,18 @@ ${params.question}`,
           ? `Choix architecturaux actifs : ${memory.validatedDecisions.slice(0, 3).join(' • ')}.`
           : `Exigences actives : ${(project.requirements || []).slice(0, 3).join(' • ')}.`;
 
-      replyText = `Voici l'état actuel de **${project.name}** :\n\n- ${fileSummary}\n- ${decisionsSummary}\n- Le composant principal \`src/App.tsx\` structure l'état réactif React 19 + TypeScript strict et peut être inspecté ou copié depuis l'onglet **Fichiers** à droite.\n\nSi vous souhaitez que j'applique une modification directe au code, indiquez-moi l'ajustement souhaité (ex. *"Ajoute un filtre par statut"*).`;
+      const entryHint =
+        questionPlan.stack === 'static-html'
+          ? `Le livrable principal \`${questionPlan.entryFile}\` contient le HTML de la page, avec \`style.css\` et \`script.js\` pour la mise en forme et les interactions natives (aucun build nécessaire).`
+          : questionPlan.stack === 'python-script'
+          ? `Le script principal \`${questionPlan.entryFile}\` est compilé via \`python3 -m py_compile\` et s'exécute sans dépendance externe.`
+          : questionPlan.stack === 'node-script'
+          ? `Le script principal \`${questionPlan.entryFile}\` s'exécute directement avec Node.js, sans bundler.`
+          : questionPlan.stack === 'document'
+          ? `Le livrable \`${questionPlan.entryFile}\` est un document rédactionnel : aucune compilation n'est requise.`
+          : `Le composant principal \`${questionPlan.entryFile}\` structure l'état réactif React 19 + TypeScript strict.`;
+
+      replyText = `Voici l'état actuel de **${project.name}** :\n\n- ${fileSummary}\n- ${decisionsSummary}\n- ${entryHint} Il peut être inspecté ou copié depuis l'onglet **Fichiers** à droite.\n\nSi vous souhaitez que j'applique une modification directe, indiquez-moi l'ajustement souhaité (ex. *"Ajoute un filtre par statut"*).`;
     }
 
     const nowAgentIso = new Date().toISOString();
@@ -624,13 +798,36 @@ ${params.question}`,
   }
 
   /**
-   * Build minimal Vite + React 19 + TypeScript scaffold files for real compilation inside E2B
+   * Build the E2B workspace adapted to the chosen stack:
+   * - React: minimal Vite + React 19 + TypeScript scaffold for real compilation;
+   * - static HTML / Python / Node / document: artefacts copied as-is (± the very
+   *   fast HTML/JS validator), with NO `package.json` and NO `npm install`.
    */
   private static buildE2BSandboxScaffold(
     projectName: string,
     filesMap: Map<string, string>,
-    workdir: string
+    workdir: string,
+    plan: StackPlan
   ) {
+    if (plan.stack !== 'react-app') {
+      const allowed = (path: string) =>
+        /\.(html?|css|m?js|cjs|json|py|txt|md|mdx|svg)$/i.test(path) &&
+        !path.startsWith('node_modules/');
+
+      const entries: Array<{ path: string; data: string }> = [...filesMap.entries()]
+        .filter(([path]) => allowed(path))
+        .map(([path, data]) => ({ path: `${workdir}/${path}`, data }));
+
+      if (plan.verification.mode === 'static-html') {
+        entries.push({
+          path: `${workdir}/astraforge-check-static.cjs`,
+          data: STATIC_HTML_CHECK_SCRIPT,
+        });
+      }
+
+      return entries;
+    }
+
     const pkgJson = JSON.stringify(
       {
         name: 'astraforge-sandbox-verify',
@@ -722,12 +919,37 @@ if (rootEl) {
 `;
 
     const entries: Array<{ path: string; data: string }> = [
-      { path: `${workdir}/package.json`, data: pkgJson },
       { path: `${workdir}/tsconfig.json`, data: tsconfigJson },
       { path: `${workdir}/vite.config.ts`, data: viteConfigTs },
-      { path: `${workdir}/index.html`, data: indexHtml },
-      { path: `${workdir}/src/main.tsx`, data: mainTsx },
     ];
+
+    // Respect a package.json generated by the model only if it can actually build.
+    const modelPkg = filesMap.get('package.json');
+    let modelPkgBuildable = false;
+    if (modelPkg) {
+      try {
+        const parsedPkg = JSON.parse(modelPkg);
+        modelPkgBuildable = Boolean(parsedPkg?.scripts?.build);
+      } catch {
+        modelPkgBuildable = false;
+      }
+    }
+    if (modelPkgBuildable) {
+      entries.push({ path: `${workdir}/package.json`, data: modelPkg as string });
+    } else {
+      entries.push({ path: `${workdir}/package.json`, data: pkgJson });
+    }
+
+    const modelIndexHtml = filesMap.get('index.html');
+    if (modelIndexHtml && /id=["']root["']/.test(modelIndexHtml)) {
+      entries.push({ path: `${workdir}/index.html`, data: modelIndexHtml });
+    } else {
+      entries.push({ path: `${workdir}/index.html`, data: indexHtml });
+    }
+
+    if (!filesMap.has('src/main.tsx')) {
+      entries.push({ path: `${workdir}/src/main.tsx`, data: mainTsx });
+    }
 
     for (const [relPath, content] of filesMap.entries()) {
       if (relPath.startsWith('src/')) {
@@ -770,6 +992,36 @@ if (rootEl) {
       manualIds
     );
     const skillsPrompt = this.formatSkillsSystemPrompt(activeSkills);
+
+    // -------------------------------------------------------------------------
+    // STACK ANALYSIS (stack-agnostic): freely choose the right artefact —
+    // static HTML/CSS/JS, React app, Node/Python script or plain document.
+    // -------------------------------------------------------------------------
+    const existingWorkspacePaths = await ProjectDatabaseService.getFiles(projectId);
+    const stackPlan: StackPlan = detectStackPlan({
+      name: project.name,
+      description: project.description,
+      requirements: project.requirements,
+      followUpInstruction: options.followUpInstruction,
+      projectType: project.type,
+      existingFiles: existingWorkspacePaths,
+    });
+
+    await this.logAndBroadcast(
+      projectId,
+      runId,
+      'architect',
+      'running',
+      'log',
+      `[Stack Planner] Stack retenue : ${stackPlan.label} — livrable principal ${stackPlan.entryFile}${
+        stackPlan.requiresBuild ? '' : ' (aucun build requis)'
+      }.`,
+      {
+        stack: stackPlan.stack,
+        entry_file: stackPlan.entryFile,
+        requires_build: stackPlan.requiresBuild,
+      }
+    );
 
     // Record user instruction in contextual memory & timeline
     const updatedHistory = [...(memory.conversationHistory || [])];
@@ -818,16 +1070,17 @@ if (rootEl) {
       stage: 'architect',
     });
 
-    // 1. AGENT NARRATION: Annonce d'intention en prose claire avant d'agir
-    const intentProse = options.followUpInstruction
-      ? `Je prends en compte votre demande : **« ${options.followUpInstruction.trim()} »**. Je vais confronter l'approche technique, mettre à jour les fichiers concernés dans le workspace et vérifier la compilation.`
-      : `Je vais concevoir l'architecture de **${project.name}**, générer les composants React/TypeScript et valider le build${
-          activeSkills.length > 0
-            ? ` en mobilisant ${activeSkills.length} Skill(s) (${activeSkills
-                .map((s) => s.name)
-                .join(', ')})`
-            : ''
-        }.`;
+    // 1. AGENT NARRATION: contextual French prose adapted to the chosen stack
+    const intentProse = buildIntentNarration({
+      plan: stackPlan,
+      projectName: project.name,
+      followUpInstruction: options.followUpInstruction,
+      skillNames: activeSkills.map((s) => s.name),
+      plannedFiles:
+        stackPlan.stack === 'react-app'
+          ? ['src/App.tsx', 'src/main.tsx', 'index.html', 'package.json']
+          : stackPlan.expectedFiles,
+    });
 
     const intentItem: ThreadTimelineItem = {
       id: `narration-intent-${runId}`,
@@ -936,39 +1189,66 @@ if (rootEl) {
       status: 'done',
     });
 
-    // Build / update ARCHITECTURE.md reflecting validated decisions + skills + deliberation
-    const archDoc = await this.generateArchitectureDocument(
-      project,
-      deliberation.synthesizedDecision,
-      memory,
-      activeSkills,
-      skillsPrompt
-    );
-    await ProjectDatabaseService.saveProjectFile(projectId, 'ARCHITECTURE.md', archDoc);
+    // ARCHITECTURE.md is only relevant for real applications (React/app builds).
+    // A static HTML page, a Python script or a Markdown document never gets one.
+    let archDoc = `# ${project.name}\n\n${project.description}\n\n- Stack : ${stackPlan.label}\n- Livrable : \`${stackPlan.entryFile}\`\n- Exigences : ${project.requirements.join(' ; ') || 'Standard'}`;
 
-    await pushOrUpdateCommandStep({
-      id: `step-arch-${runId}`,
-      command: 'write_file ARCHITECTURE.md',
-      stdout: `ARCHITECTURE.md écrit (${archDoc.length} octets, ${archDoc.split('\n').length} lignes).`,
-      status: 'done',
-    });
+    if (stackPlan.architectureDoc) {
+      archDoc = await this.generateArchitectureDocument(
+        project,
+        deliberation.synthesizedDecision,
+        memory,
+        activeSkills,
+        skillsPrompt,
+        stackPlan
+      );
+      await ProjectDatabaseService.saveProjectFile(projectId, 'ARCHITECTURE.md', archDoc);
 
-    await this.logAndBroadcast(
-      projectId,
-      runId,
-      'architect',
-      'completed',
-      'file_created',
-      `[Architecture] ARCHITECTURE.md consolidé (${archDoc.length} octets).`,
-      { path: 'ARCHITECTURE.md', size: archDoc.length }
-    );
+      await pushOrUpdateCommandStep({
+        id: `step-arch-${runId}`,
+        command: 'write_file ARCHITECTURE.md',
+        stdout: `ARCHITECTURE.md écrit (${archDoc.length} octets, ${archDoc.split('\n').length} lignes).`,
+        status: 'done',
+      });
 
-    // Prepare workspace file map (preload existing src/App.tsx on follow-up edits)
-    const existingAppCode = await ProjectDatabaseService.getFileContent(
-      projectId,
-      'src/App.tsx'
-    );
+      await this.logAndBroadcast(
+        projectId,
+        runId,
+        'architect',
+        'completed',
+        'file_created',
+        `[Architecture] ARCHITECTURE.md consolidé (${archDoc.length} octets).`,
+        { path: 'ARCHITECTURE.md', size: archDoc.length }
+      );
+    } else {
+      await pushOrUpdateCommandStep({
+        id: `step-arch-${runId}`,
+        command: `plan_stack ${stackPlan.stack} --no-architecture-doc`,
+        stdout: `Stack ${stackPlan.label} : aucun ARCHITECTURE.md requis, livrable ciblé ${stackPlan.entryFile}.`,
+        status: 'done',
+      });
+    }
+
+    // Prepare workspace file map (preload existing files on follow-up edits)
+    const existingAppCode =
+      stackPlan.stack === 'react-app'
+        ? await ProjectDatabaseService.getFileContent(projectId, 'src/App.tsx')
+        : null;
     const workspaceFiles = new Map<string, string>();
+
+    // Preload current artefacts so self-repair can patch any language/file.
+    for (const existingPath of existingWorkspacePaths.slice(0, 12)) {
+      try {
+        const content = await ProjectDatabaseService.getFileContent(projectId, existingPath);
+        if (content) workspaceFiles.set(existingPath, content);
+      } catch {
+        // Ignore unreadable artefacts
+      }
+    }
+    // An empty map or no-op when the project is brand new.
+    if (workspaceFiles.size === 0 && existingAppCode) {
+      workspaceFiles.set('src/App.tsx', existingAppCode);
+    }
 
     // Optional persistent E2B Sandbox across iterations of this run
     const e2bApiKey = process.env.E2B_API_KEY?.trim();
@@ -1033,8 +1313,8 @@ if (rootEl) {
         if (iteration === 1) {
           await pushOrUpdateCommandStep({
             id: `step-synth-${runId}`,
-            command: 'synthesize_files src/App.tsx --model qwen/qwen3.8-27b',
-            stdout: 'Génération des composants React 19 + TypeScript...',
+            command: `synthesize_files ${stackPlan.entryFile} --stack=${stackPlan.stack} --model qwen/qwen3.8-27b`,
+            stdout: `Génération (${stackPlan.label})…`,
             status: 'running',
           });
 
@@ -1042,11 +1322,13 @@ if (rootEl) {
 
           const initialFiles = await this.synthesizeWorkspaceFiles({
             project,
+            plan: stackPlan,
             archDoc,
             deliberationSummary: deliberation.synthesizedDecision,
             memory,
             skillsPrompt,
             existingAppCode,
+            existingWorkspace: workspaceFiles,
             followUpInstruction: options.followUpInstruction,
           });
 
@@ -1068,63 +1350,70 @@ if (rootEl) {
 
           await pushOrUpdateCommandStep({
             id: `step-synth-${runId}`,
-            command: 'synthesize_files src/App.tsx --model qwen/qwen3.8-27b',
+            command: `synthesize_files ${stackPlan.entryFile} --stack=${stackPlan.stack} --model qwen/qwen3.8-27b`,
             stdout: `Fichiers écrits :\n${writtenSummary.join('\n')}`,
             status: 'done',
           });
         } else {
-          // Diagnostic & targeted self-repair iteration
+          // Diagnostic & targeted self-repair iteration (works for any language)
           repairAttempts += 1;
           const repairStepId = `step-repair-${runId}-${iteration}`;
           await pushOrUpdateCommandStep({
             id: repairStepId,
-            command: `auto_repair src/App.tsx --attempt ${repairAttempts}`,
+            command: `auto_repair ${stackPlan.entryFile} --attempt ${repairAttempts}`,
             stdout: `Analyse de la trace d'erreur et correction ciblée...\n${(
               lastDiagnostics[0] || ''
             ).slice(0, 320)}`,
             status: 'running',
           });
 
-          const currentApp = workspaceFiles.get('src/App.tsx') || '';
-          const repairedApp = await this.repairAppCode({
+          const repairedFiles = await this.repairWorkspaceFiles({
             project,
-            currentCode: currentApp,
+            plan: stackPlan,
+            files: workspaceFiles,
             diagnostics: lastDiagnostics,
             skillsPrompt,
             memory,
           });
 
-          workspaceFiles.set('src/App.tsx', repairedApp);
-          await ProjectDatabaseService.saveProjectFile(projectId, 'src/App.tsx', repairedApp);
+          let repairedBytes = 0;
+          for (const [repairedPath, repairedContent] of repairedFiles.entries()) {
+            workspaceFiles.set(repairedPath, repairedContent);
+            repairedBytes += repairedContent.length;
+            await ProjectDatabaseService.saveProjectFile(
+              projectId,
+              repairedPath,
+              repairedContent
+            );
+            await this.logAndBroadcast(
+              projectId,
+              runId,
+              'developer',
+              'running',
+              'file_created',
+              `[Itération ${iteration}] ${repairedPath} mis à jour (${repairedContent.length} octets)`,
+              { path: repairedPath, size: repairedContent.length }
+            );
+          }
 
           const summaryFix =
             lastDiagnostics[0]?.slice(0, 160) ||
-            'Correction des imports et du typage TypeScript';
+            `Correction structurelle de ${stackPlan.entryFile}`;
           const repairEntry = `[Itération ${iteration}] Corrigé : ${summaryFix}`;
           repairsLog.push(repairEntry);
           resolvedErrorsSession.push({
             iteration,
             issue: summaryFix,
-            resolution: `Réécriture chirurgicale de src/App.tsx (${repairedApp.length} octets)`,
+            resolution: `Réécriture chirurgicale de ${repairedFiles.size} fichier(s) ${stackPlan.label} (${repairedBytes} octets)`,
             timestamp: new Date().toISOString(),
           });
 
           await pushOrUpdateCommandStep({
             id: repairStepId,
-            command: `auto_repair src/App.tsx --attempt ${repairAttempts}`,
-            stdout: `src/App.tsx mis à jour (${repairedApp.split('\n').length} lignes, ${repairedApp.length} octets).\nCorrectif appliqué : ${summaryFix}`,
+            command: `auto_repair ${stackPlan.entryFile} --attempt ${repairAttempts}`,
+            stdout: `${[...repairedFiles.keys()].join(', ')} mis à jour (${repairedBytes} octets).\nCorrectif appliqué : ${summaryFix}`,
             status: 'done',
           });
-
-          await this.logAndBroadcast(
-            projectId,
-            runId,
-            'developer',
-            'running',
-            'file_created',
-            `[Itération ${iteration}] src/App.tsx mis à jour (${repairedApp.length} octets)`,
-            { path: 'src/App.tsx', size: repairedApp.length }
-          );
         }
 
         if (await this.checkCancelled(runId)) return;
@@ -1133,16 +1422,16 @@ if (rootEl) {
         await ProjectDatabaseService.updateRun(runId, { stage: 'auditor' });
 
         const verifyCmdLabel = sandbox
-          ? 'npx tsc --noEmit && npm run build'
-          : 'verify_ast_and_contracts src/App.tsx';
+          ? this.describeVerificationCommand(stackPlan)
+          : `verify_structure ${stackPlan.entryFile} --stack=${stackPlan.stack}`;
         const verifyStepId = `step-verify-${runId}-${iteration}`;
 
         await pushOrUpdateCommandStep({
           id: verifyStepId,
           command: verifyCmdLabel,
           stdout: sandbox
-            ? 'Exécution dans E2B Cloud Sandbox...'
-            : 'Contrôle syntaxique, imports et structure JSX...',
+            ? `Exécution dans E2B Cloud Sandbox — ${stackPlan.verification.label}…`
+            : this.describeStaticVerification(stackPlan),
           status: 'running',
         });
 
@@ -1151,6 +1440,7 @@ if (rootEl) {
           runId,
           projectName: project.name,
           workspaceFiles,
+          plan: stackPlan,
           sandbox,
           e2bWorkdir,
           installDeps: !e2bDependenciesInstalled,
@@ -1170,8 +1460,8 @@ if (rootEl) {
               command: verifyCmdLabel,
               stdout: `✓ Validation réussie (${
                 verificationMode === 'e2b-sandbox'
-                  ? 'E2B Cloud Sandbox : tsc --noEmit && vite build OK'
-                  : 'Audit Statique IA : structure React 19 & imports valides'
+                  ? `E2B Cloud Sandbox : ${stackPlan.verification.label} OK`
+                  : `Audit statique : ${stackPlan.label} conforme`
               }) en ${validation.durationMs}ms.`,
               status: 'done',
               durationMs: validation.durationMs,
@@ -1185,7 +1475,7 @@ if (rootEl) {
             'auditor',
             'completed',
             'log',
-            `[Itération ${iteration}/${MAX_ITERATIONS}] Build sain validé (${
+            `[Itération ${iteration}/${MAX_ITERATIONS}] ${stackPlan.label} validé (${
               verificationMode === 'e2b-sandbox' ? 'E2B Cloud Sandbox' : 'Audit Statique IA'
             }) en ${validation.durationMs}ms.`,
             {
@@ -1238,9 +1528,10 @@ if (rootEl) {
       }
     }
 
-    // Save auxiliary bundle files (index.html preview, package.json, README.md, tests)
-    const finalAppCode = workspaceFiles.get('src/App.tsx') || '';
-    const bundleFiles = this.buildFileBundle(project, finalAppCode);
+    // Save auxiliary bundle files, strictly adapted to the chosen stack
+    // (React: preview index.html + package.json + README — static HTML / Python /
+    // Node / document: no artificial React bundle is injected anymore).
+    const bundleFiles = this.buildFileBundle(project, workspaceFiles, stackPlan);
     for (const file of bundleFiles) {
       if (!workspaceFiles.has(file.path)) {
         await ProjectDatabaseService.saveProjectFile(projectId, file.path, file.content);
@@ -1275,20 +1566,19 @@ if (rootEl) {
       );
     }
 
-    // Emit clear post-execution summary narration in French
-    const validationLine =
-      verificationMode === 'e2b-sandbox'
-        ? `TypeScript (\`tsc --noEmit\`) OK, build Vite dans **E2B Cloud Sandbox** OK (${iterationsUsed} itération${
-            iterationsUsed > 1 ? 's' : ''
-          }${repairAttempts > 0 ? `, ${repairAttempts} auto-réparation(s)` : ''}).`
-        : `Contrôle structurel TypeScript/JSX OK, audit croisé validé (${iterationsUsed} itération${
-            iterationsUsed > 1 ? 's' : ''
-          }${repairAttempts > 0 ? `, ${repairAttempts} auto-réparation(s)` : ''}).`;
+    // Emit clear post-execution summary narration in French, adapted to the stack
+    const validationLine = buildValidationLine({
+      plan: stackPlan,
+      verificationMode,
+      iterations: iterationsUsed,
+      repairAttempts,
+      durationMs: totalVerifyDurationMs,
+    });
 
     const summaryProse = [
       options.followUpInstruction
-        ? `J'ai appliqué la mise à jour demandée et vérifié les artefacts de **${project.name}**.`
-        : `J'ai créé et vérifié les fichiers de **${project.name}**.`,
+        ? `J'ai appliqué la mise à jour demandée et vérifié les artefacts de **${project.name}** (${stackPlan.label}).`
+        : `J'ai créé et vérifié les fichiers de **${project.name}** (${stackPlan.label}).`,
       '',
       `- **Fichiers prêts dans le panneau de droite** : ${allSavedFiles
         .map((f) => `\`${f}\``)
@@ -1339,8 +1629,8 @@ if (rootEl) {
 
     const testerFindings = [
       verificationMode === 'e2b-sandbox'
-        ? `Compilation réelle validée dans E2B Cloud Sandbox en ${iterationsUsed} itération(s).`
-        : `Validation structurelle, imports et contrats React 19 validés en ${iterationsUsed} itération(s).`,
+        ? `Vérification réelle (${stackPlan.verification.label}) validée dans E2B Cloud Sandbox en ${iterationsUsed} itération(s).`
+        : `Validation structurelle ${stackPlan.label} (${stackPlan.entryFile}) réussie en ${iterationsUsed} itération(s).`,
       `Mémoire contextuelle synchronisée (${(memory.validatedDecisions || []).length} décisions de cadrage conservées).`,
       activeSkills.length > 0
         ? `Skills mobilisés dans le contexte système : ${activeSkills.map((s) => s.name).join(', ')}.`
@@ -1356,7 +1646,7 @@ if (rootEl) {
       } validé — Score : ${score}/100`,
       `Mode : ${
         verificationMode === 'e2b-sandbox' ? 'E2B Cloud Sandbox' : 'Audit Statique IA'
-      } • Itérations : ${iterationsUsed}/${MAX_ITERATIONS} • Tentatives de réparation : ${repairAttempts}`,
+      } • Stack : ${stackPlan.label} • Itérations : ${iterationsUsed}/${MAX_ITERATIONS} • Tentatives de réparation : ${repairAttempts}`,
     ];
 
     const testSuites = [
@@ -1384,7 +1674,7 @@ if (rootEl) {
             active_skills: activeSkills.map((s) => ({ id: s.id, name: s.name })),
           }
         : {
-            suite: 'Audit Statique IA & Garde-fous TSX',
+            suite: `Audit Statique IA & Garde-fous (${stackPlan.label})`,
             name: `Boucle autonome (${iterationsUsed} itération(s), ${repairAttempts} réparation(s))`,
             status: 'passed',
             duration_ms: totalVerifyDurationMs || 58,
@@ -1431,20 +1721,64 @@ if (rootEl) {
     );
   }
 
+  /** Human readable E2B command, adapted to the stack (shown in the command group). */
+  private static describeVerificationCommand(plan: StackPlan): string {
+    switch (plan.verification.mode) {
+      case 'static-html':
+        return 'node astraforge-check-static.cjs index.html  # HTML/JS, < 2 s, sans npm install';
+      case 'python':
+        return 'python3 -m py_compile main.py';
+      case 'node-script':
+        return 'node --check index.js';
+      case 'document':
+        return 'validate_document --no-compile';
+      case 'node-build':
+      default:
+        return plan.requiresBuild ? 'npm install && npm run build' : 'npm run build';
+    }
+  }
+
+  /** Offline equivalent label. */
+  private static describeStaticVerification(plan: StackPlan): string {
+    switch (plan.verification.mode) {
+      case 'static-html':
+        return 'Contrôle des balises HTML, des <script> inline et des ressources locales…';
+      case 'python':
+        return 'Contrôle de la syntaxe Python, de l’indentation et des blocs…';
+      case 'node-script':
+        return 'Contrôle syntaxique JavaScript (accolades, exports)…';
+      case 'document':
+        return 'Contrôle rédactionnel du document (aucune compilation)…';
+      case 'node-build':
+      default:
+        return 'Contrôle syntaxique, imports et structure JSX…';
+    }
+  }
+
+  /**
+   * Adaptive E2B verification: the command (and therefore the cost) depends on the
+   * stack that was actually generated.
+   *   - static HTML (index.html, no package.json): no `npm install`, no `vite build`,
+   *     a < 2 s HTML/JS validator instead;
+   *   - package.json projects: install dependencies + `npm run build` / `tsc`;
+   *   - Python: `python3 -m py_compile main.py`;
+   *   - documents: no compilation at all.
+   */
   private static async verifyIteration(params: {
     projectId: string;
     runId: number;
     projectName: string;
     workspaceFiles: Map<string, string>;
+    plan: StackPlan;
     sandbox: Sandbox | null;
     e2bWorkdir: string;
     installDeps: boolean;
   }): Promise<CodeValidationOutcome> {
     const start = Date.now();
-    const appCode = params.workspaceFiles.get('src/App.tsx') || '';
+    const plan = resolveWorkspacePlan([...params.workspaceFiles.keys()], params.plan);
 
-    // Always run fast static sanity checks first
-    const staticIssues = this.performStaticStructuralCheck(appCode);
+    // Always run the fast structural checks first (they also cover the offline path)
+    const staticIssues = this.performStackChecks(plan, params.workspaceFiles);
 
     if (params.sandbox) {
       const streamChunk = (prefix: string, chunk: string) => {
@@ -1468,48 +1802,81 @@ if (rootEl) {
         const scaffold = this.buildE2BSandboxScaffold(
           params.projectName,
           params.workspaceFiles,
-          params.e2bWorkdir
+          params.e2bWorkdir,
+          plan
         );
+
+        if (scaffold.length === 0) {
+          return {
+            passed: false,
+            verificationMode: 'e2b-sandbox',
+            diagnostics: [`Aucun fichier livrable à vérifier pour la stack ${plan.label}.`],
+            durationMs: Date.now() - start,
+          };
+        }
+
         await params.sandbox.files.write(scaffold);
 
-        if (params.installDeps) {
+        // `npm install` is ONLY relevant for package.json projects.
+        if (plan.verification.mode === 'node-build' && params.installDeps) {
+          const install = plan.verification.installCommand || 'npm install --no-audit --no-fund';
           await this.logAndBroadcast(
             params.projectId,
             params.runId,
             'auditor',
             'running',
             'log',
-            `[E2B Sandbox] Installation des dépendances (npm install --no-audit --no-fund)...`
+            `[E2B Sandbox] ${install}...`
           );
-          await params.sandbox.commands.run('npm install --no-audit --no-fund', {
+          await params.sandbox.commands.run(install, {
             cwd: params.e2bWorkdir,
             timeoutMs: 150_000,
             onStdout: (o) => streamChunk('[E2B npm]', o),
             onStderr: (e) => streamChunk('[E2B npm]', e),
           });
+        } else if (plan.verification.mode !== 'node-build') {
+          await this.logAndBroadcast(
+            params.projectId,
+            params.runId,
+            'auditor',
+            'running',
+            'log',
+            `[E2B Sandbox] Aucune dépendance à installer (${plan.label}) — vérification directe.`
+          );
+        }
+
+        const checkCommand = this.resolveCheckCommand(plan, params.workspaceFiles);
+
+        if (!checkCommand) {
+          // Document deliverables: nothing to compile, structural review only.
+          return {
+            passed: staticIssues.length === 0,
+            verificationMode: 'e2b-sandbox',
+            diagnostics: staticIssues,
+            durationMs: Date.now() - start,
+          };
         }
 
         let stdoutAcc = '';
         let stderrAcc = '';
 
         try {
-          const res = await params.sandbox.commands.run(
-            'npx tsc --noEmit && npm run build',
-            {
-              cwd: params.e2bWorkdir,
-              timeoutMs: 90_000,
-              onStdout: (o) => {
-                stdoutAcc += o;
-                streamChunk('[E2B build]', o);
-              },
-              onStderr: (e) => {
-                stderrAcc += e;
-                streamChunk('[E2B build]', e);
-              },
-            }
-          );
+          const res = await params.sandbox.commands.run(checkCommand, {
+            cwd: params.e2bWorkdir,
+            timeoutMs: plan.verification.timeoutMs,
+            onStdout: (o) => {
+              stdoutAcc += o;
+              streamChunk(`[E2B ${plan.verification.mode}]`, o);
+            },
+            onStderr: (e) => {
+              stderrAcc += e;
+              streamChunk(`[E2B ${plan.verification.mode}]`, e);
+            },
+          });
 
-          if (res.exitCode === 0) {
+          const combined = `${res.stdout || stdoutAcc}\n${res.stderr || stderrAcc}`.trim();
+
+          if (res.exitCode === 0 && staticIssues.length === 0) {
             return {
               passed: true,
               verificationMode: 'e2b-sandbox',
@@ -1518,11 +1885,10 @@ if (rootEl) {
             };
           }
 
-          const combined = `${res.stdout || stdoutAcc}\n${res.stderr || stderrAcc}`.trim();
           return {
             passed: false,
             verificationMode: 'e2b-sandbox',
-            diagnostics: [combined || 'Échec de compilation E2B'],
+            diagnostics: [...staticIssues, combined || `Échec de vérification (${plan.verification.label})`],
             durationMs: Date.now() - start,
           };
         } catch (cmdErr: any) {
@@ -1534,7 +1900,7 @@ if (rootEl) {
           return {
             passed: false,
             verificationMode: 'e2b-sandbox',
-            diagnostics: [errOutput || 'Erreur compilateur TypeScript/Vite'],
+            diagnostics: [...staticIssues, errOutput || `Erreur de vérification (${plan.label})`],
             durationMs: Date.now() - start,
           };
         }
@@ -1543,7 +1909,8 @@ if (rootEl) {
       }
     }
 
-    if (!OmniRouter.hasAnyLiveProvider()) {
+    // Offline / static structural verification (works for every stack)
+    if (plan.verification.mode === 'node-build' && !OmniRouter.hasAnyLiveProvider()) {
       await sleep(320);
     }
 
@@ -1564,6 +1931,213 @@ if (rootEl) {
     };
   }
 
+  /**
+   * Resolve the exact E2B command against the files that were really generated
+   * (the model may legitimately name the entrypoint differently).
+   */
+  private static resolveCheckCommand(plan: StackPlan, files: Map<string, string>): string | null {
+    const paths = [...files.keys()];
+    switch (plan.verification.mode) {
+      case 'static-html': {
+        const entry =
+          paths.find((p) => p === 'index.html') || paths.find((p) => /\.html?$/i.test(p));
+        return entry ? `node astraforge-check-static.cjs . ${entry}` : null;
+      }
+      case 'python': {
+        const pyFiles = paths.filter((p) => p.endsWith('.py'));
+        return pyFiles.length > 0 ? `python3 -m py_compile ${pyFiles.join(' ')}` : null;
+      }
+      case 'node-script': {
+        const entry =
+          paths.find((p) => p === 'index.js') ||
+          paths.find((p) => /\.(m?js|cjs)$/i.test(p));
+        return entry ? `node --check ${entry}` : null;
+      }
+      case 'document':
+        return null;
+      case 'node-build':
+      default:
+        return plan.verification.checkCommand;
+    }
+  }
+
+  /**
+   * Fast, dependency-free structural checks dispatched by stack
+   * (used both offline and before the E2B run).
+   */
+  private static performStackChecks(plan: StackPlan, files: Map<string, string>): string[] {
+    switch (plan.verification.mode) {
+      case 'static-html':
+        return this.performStaticHtmlChecks(files);
+      case 'python':
+        return this.performPythonChecks(files);
+      case 'node-script':
+        return this.performNodeChecks(files);
+      case 'document':
+        return this.performDocumentChecks(files);
+      case 'node-build':
+      default:
+        return this.performStaticStructuralCheck(files.get('src/App.tsx') || '');
+    }
+  }
+
+  private static performStaticHtmlChecks(files: Map<string, string>): string[] {
+    const issues: string[] = [];
+    const entryPath =
+      [...files.keys()].find((p) => p === 'index.html') ||
+      [...files.keys()].find((p) => /\.html?$/i.test(p));
+    const html = entryPath ? files.get(entryPath) || '' : '';
+
+    if (!entryPath || html.trim().length < 40) {
+      return ['index.html manquant ou incomplet (page statique attendue).'];
+    }
+    if (html.includes('<<<FILE:') || html.includes('<<<END_FILE>>>')) {
+      issues.push('Marqueurs de blocs LLM résiduels (<<<FILE: / <<<END_FILE>>>) dans index.html.');
+    }
+    if (!/<!DOCTYPE\s+html/i.test(html)) {
+      issues.push('index.html doit commencer par <!DOCTYPE html>.');
+    }
+    if (!/<html[\s>]/i.test(html) || !/<\/html>/i.test(html)) {
+      issues.push('Balise <html> non ouverte ou non fermée.');
+    }
+    if (!/<body[\s>]/i.test(html) || !/<\/body>/i.test(html)) {
+      issues.push('Balise <body> non ouverte ou non fermée.');
+    }
+    if (/<script[^>]+src=["'][^"']*\.tsx?["']/i.test(html)) {
+      issues.push('index.html ne doit pas référencer un entrypoint TSX (page statique attendue).');
+    }
+
+    const tracked = ['div', 'section', 'header', 'footer', 'main', 'nav', 'form', 'ul', 'ol', 'table', 'article', 'aside'];
+    const balance = new Map<string, number>();
+    const tagRegex = /<\/?([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*?(\/?)>/g;
+    let match: RegExpExecArray | null;
+    while ((match = tagRegex.exec(html)) !== null) {
+      const tag = match[1].toLowerCase();
+      if (!tracked.includes(tag) || match[2] === '/') continue;
+      const delta = /^<\//.test(match[0]) ? -1 : 1;
+      balance.set(tag, (balance.get(tag) || 0) + delta);
+    }
+    for (const [tag, delta] of balance.entries()) {
+      if (delta !== 0) {
+        issues.push(
+          `Balise <${tag}> déséquilibrée (${delta > 0 ? 'non fermée' : 'fermeture orpheline'}).`
+        );
+      }
+    }
+
+    // Inline <script> syntax (compiled only, never executed)
+    const inlineScripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)];
+    inlineScripts.forEach((script, index) => {
+      const code = (script[1] || '').trim();
+      if (!code) return;
+      try {
+        // eslint-disable-next-line no-new-func
+        new Function(code);
+      } catch (err: any) {
+        issues.push(`Erreur de syntaxe dans le <script> inline #${index + 1} : ${err?.message || err}`);
+      }
+    });
+
+    // Local resources must exist in the workspace
+    const refs = [...html.matchAll(/(?:src|href)=["'](?!https?:|data:|mailto:|tel:|#|\/\/)([^"']+)["']/gi)];
+    for (const ref of refs) {
+      const clean = (ref[1] || '').split('?')[0].split('#')[0];
+      if (!clean || clean.startsWith('/')) continue;
+      if (!files.has(clean)) {
+        issues.push(`Ressource locale référencée mais absente du workspace : ${clean}`);
+      }
+    }
+
+    return issues;
+  }
+
+  private static performPythonChecks(files: Map<string, string>): string[] {
+    const entry =
+      [...files.keys()].find((p) => p === 'main.py') ||
+      [...files.keys()].find((p) => p.endsWith('.py'));
+    const code = entry ? files.get(entry) || '' : '';
+    if (!entry || code.trim().length < 30) {
+      return ['main.py manquant ou incomplet (script Python attendu).'];
+    }
+
+    const issues: string[] = [];
+    if (code.includes('<<<FILE:') || code.includes('```')) {
+      issues.push('Marqueurs Markdown/LLM résiduels détectés dans main.py.');
+    }
+    if (/\t/.test(code) && /^ {2,}\S/m.test(code)) {
+      issues.push('Indentation mixte (tabulations + espaces) dans main.py.');
+    }
+
+    const lines = code.split('\n');
+    lines.forEach((line, index) => {
+      if (/^\s*(def|class)\s+\w+.*\)\s*$/.test(line)) {
+        issues.push(`Déclaration non terminée par « : » ligne ${index + 1} de main.py.`);
+      }
+    });
+
+    if (!/if\s+__name__\s*==\s*['"]__main__['"]\s*:/.test(code)) {
+      issues.push('Point d’entrée manquant : ajouter `if __name__ == "__main__":`.');
+    }
+
+    return issues;
+  }
+
+  private static performNodeChecks(files: Map<string, string>): string[] {
+    const entry =
+      [...files.keys()].find((p) => p === 'index.js') ||
+      [...files.keys()].find((p) => /\.(m?js|cjs)$/i.test(p));
+    const code = entry ? files.get(entry) || '' : '';
+    if (!entry || code.trim().length < 30) {
+      return ['index.js manquant ou incomplet (script Node.js attendu).'];
+    }
+
+    const issues: string[] = [];
+    if (code.includes('<<<FILE:') || code.includes('```')) {
+      issues.push('Marqueurs Markdown/LLM résiduels détectés dans index.js.');
+    }
+
+    const stripStringsAndComments = (src: string) =>
+      src
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/(^|[^:])\/\/.*$/gm, '$1')
+        .replace(/'(?:\\.|[^'\\])*'/g, "''")
+        .replace(/"(?:\\.|[^"\\])*"/g, '""')
+        .replace(/`(?:\\.|[^`\\])*`/g, '``');
+
+    const cleaned = stripStringsAndComments(code);
+    const pairs: Array<[string, string]> = [
+      ['{', '}'],
+      ['(', ')'],
+      ['[', ']'],
+    ];
+    for (const [open, close] of pairs) {
+      const opened = (cleaned.match(new RegExp(`\\${open}`, 'g')) || []).length;
+      const closed = (cleaned.match(new RegExp(`\\${close}`, 'g')) || []).length;
+      if (opened !== closed) {
+        issues.push(`Déséquilibre ${open}${close} dans index.js (${opened} ouverts / ${closed} fermés).`);
+      }
+    }
+
+    return issues;
+  }
+
+  private static performDocumentChecks(files: Map<string, string>): string[] {
+    const entries = [...files.entries()].filter(([p]) => /\.(md|mdx|txt)$/i.test(p));
+    if (entries.length === 0) {
+      return ['Aucun document Markdown/texte généré alors que la demande est rédactionnelle.'];
+    }
+    const issues: string[] = [];
+    for (const [path, content] of entries) {
+      if (content.trim().length < 60) {
+        issues.push(`${path} est trop court pour constituer un livrable rédactionnel.`);
+      }
+      if (content.includes('<<<FILE:') || content.includes('<<<END_FILE>>>')) {
+        issues.push(`Marqueurs de blocs LLM résiduels dans ${path}.`);
+      }
+    }
+    return issues;
+  }
+
   private static async generateArchitectureDocument(
     project: {
       name: string;
@@ -1574,13 +2148,15 @@ if (rootEl) {
     deliberationDecision: string,
     memory: ProjectMemory,
     activeSkills: Skill[],
-    skillsPrompt: string
+    skillsPrompt: string,
+    plan: StackPlan
   ): Promise<string> {
     if (OmniRouter.hasAnyLiveProvider()) {
       const res = await OmniRouter.complete({
         systemPrompt: skillsPrompt || undefined,
         userPrompt: `Rédige une spécification technique claire et structurée en Markdown (ARCHITECTURE.md) pour :
 Projet : ${project.name} (${project.type || 'web'})
+Stack retenue par l'agent : ${plan.label} — livrable principal \`${plan.entryFile}\`
 Description : ${project.description}
 Exigences & Choix de cadrage validés : ${[
           ...project.requirements,
@@ -1621,7 +2197,8 @@ ${project.description}
 
 ${memory.customNotes ? `> **Précisions de cadrage** : ${memory.customNotes}\n` : ''}
 - **Typologie** : \`${(project.type || 'web').toUpperCase()}\`
-- **Stack cible** : React 19, TypeScript 5, Tailwind CSS 4, Lucide Icons
+- **Stack cible** : ${plan.label}
+- **Livrable principal** : \`${plan.entryFile}\`
 
 ## 2. Synthèse de Délibération Croisée (Gemini ⇄ Qwen)
 ${deliberationDecision}
@@ -1632,15 +2209,86 @@ ${reqList}
 ## 4. Skills Actifs Injectés
 ${skillsSection}
 
-## 5. Structure Modulaire du Workspace
+## 5. Structure du Workspace
 \`\`\`text
-src/
-├── App.tsx                 # Composant racine autonome, état réactif & persistance
-├── components/
-│   └── DomainModules.tsx   # Cartes KPI, filtres dynamiques et actions métier
-└── styles/
-    └── theme.css           # Jetons de design sombre mat (#181817 / #1e1e1d)
+${plan.expectedFiles.join('\n')}
 \`\`\``;
+  }
+
+  /** Strict multi-file deliverable prompt, adapted to the chosen stack. */
+  private static buildDeliverableSystemPrompt(plan: StackPlan, skillsPrompt?: string): string {
+    const stackRules: Record<string, string> = {
+      'static-html':
+        'Réponds avec `index.html` (HTML5 sémantique, responsive, accessible) qui référence `style.css` et `script.js` en relatif. Aucun framework, aucun React, aucun package.json, aucun src/App.tsx. Le CSS et le JS doivent être complets et natifs.',
+      'python-script':
+        'Réponds avec `main.py` uniquement : Python 3 standard library, typé, PEP8, point d’entrée `if __name__ == "__main__":`. Aucune dépendance externe.',
+      'node-script':
+        'Réponds avec `index.js` uniquement : Node.js natif (CommonJS), aucune dépendance, aucune étape de build, exécutable par `node index.js`.',
+      document:
+        'Réponds avec un document Markdown complet et soigné (aucun code compilable, aucune balise de framework).',
+      'react-app':
+        'Réponds avec `src/App.tsx` (React 19 + TypeScript strict, imports `react` et `lucide-react` uniquement).',
+    };
+
+    return [
+      `Tu es l’Agent Autonome Senior d’AstraForge. Stack imposée pour cette demande : ${plan.label}.`,
+      `Livrables attendus : ${plan.expectedFiles.join(', ')}.`,
+      stackRules[plan.stack] || '',
+      'FORMAT DE SORTIE STRICT — un bloc par fichier, sans aucun texte autour :',
+      '<<<FILE:chemin/relatif>>>',
+      '<contenu complet du fichier>',
+      '<<<END_FILE>>>',
+      'Interdits : chemins absolus, « ``` » dans le contenu, explications hors blocs, fichiers non demandés.',
+      skillsPrompt ? `SKILLS ACTIFS À RESPECTER :\n${skillsPrompt}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  private static buildDeliverableUserPrompt(params: {
+    plan: StackPlan;
+    project: { name: string; description: string; requirements: string[] };
+    allRequirements: string[];
+    memory: ProjectMemory;
+    archDoc: string;
+    deliberationSummary: string;
+    followUpInstruction?: string;
+    existingWorkspace: Map<string, string>;
+  }): string {
+    const existingExcerpt = [...params.existingWorkspace.entries()]
+      .filter(([path]) => /\.(html?|css|m?js|cjs|py|md|mdx|txt)$/i.test(path))
+      .slice(0, 3)
+      .map(([path, content]) => `--- ${path} ---\n${content.slice(0, 2200)}`)
+      .join('\n\n');
+
+    return [
+      params.followUpInstruction
+        ? `Mets à jour les fichiers existants selon cette nouvelle demande utilisateur : ${params.followUpInstruction}`
+        : `Livre les fichiers demandés pour ce projet.`,
+      '',
+      `Projet : ${params.project.name}`,
+      `Description : ${params.project.description}`,
+      `Stack : ${params.plan.label} (livrable principal \`${params.plan.entryFile}\`)`,
+      `Exigences & décisions validées : ${params.allRequirements.join(' ; ') || 'Standard'}`,
+      `Notes utilisateur : ${params.memory.customNotes || 'Aucune'}`,
+      `Décision de délibération : ${params.deliberationSummary}`,
+      `Spécification interne :\n${params.archDoc.slice(0, 1200)}`,
+      existingExcerpt ? `État actuel du workspace (à préserver et faire évoluer) :\n${existingExcerpt}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  private static defaultPreferredChain() {
+    return [
+      ...(process.env.OMNIROUTE_BASE_URL?.trim()
+        ? [{ provider: 'omniroute' as const, model: 'qwen/qwen3.8-27b' }]
+        : []),
+      { provider: 'groq' as const, model: process.env.GROQ_DEFAULT_MODEL || 'qwen/qwen3.8-27b' },
+      { provider: 'groq' as const, model: 'openai/gpt-oss-120b' },
+      { provider: 'gemini' as const, model: process.env.GEMINI_DEFAULT_MODEL || 'gemini-3.8-flash' },
+      { provider: 'gemini' as const, model: 'gemini-3.5-flash-lite' },
+    ];
   }
 
   private static async synthesizeWorkspaceFiles(params: {
@@ -1651,11 +2299,13 @@ src/
       requirements: string[];
       type?: string;
     };
+    plan: StackPlan;
     archDoc: string;
     deliberationSummary: string;
     memory: ProjectMemory;
     skillsPrompt: string;
     existingAppCode: string | null;
+    existingWorkspace: Map<string, string>;
     followUpInstruction?: string;
   }): Promise<Map<string, string>> {
     const files = new Map<string, string>();
@@ -1666,17 +2316,21 @@ src/
       ])
     );
 
-    if (OmniRouter.hasAnyLiveProvider()) {
-      const systemPrompt = [
-        'You are AstraForge Autonomous Senior Engineer. Return ONLY complete, valid React 19 + TypeScript + Tailwind CSS code for src/App.tsx, without markdown fences or explanations.',
-        'STRICT RULES: Use ONLY `react` and `lucide-react` imports. Export a default App component (`export default function App()`).',
-        params.skillsPrompt ? `ACTIVE SKILLS INSTRUCTIONS:\n${params.skillsPrompt}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+    // ---------------------------------------------------------------------
+    // 1. React / TypeScript application (the historical path, kept intact)
+    // ---------------------------------------------------------------------
+    if (params.plan.stack === 'react-app') {
+      if (OmniRouter.hasAnyLiveProvider()) {
+        const systemPrompt = [
+          'You are AstraForge Autonomous Senior Engineer. Return ONLY complete, valid React 19 + TypeScript + Tailwind CSS code for src/App.tsx, without markdown fences or explanations.',
+          'STRICT RULES: Use ONLY `react` and `lucide-react` imports. Export a default App component (`export default function App()`).',
+          params.skillsPrompt ? `ACTIVE SKILLS INSTRUCTIONS:\n${params.skillsPrompt}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
 
-      const userPrompt = params.followUpInstruction && params.existingAppCode
-        ? `Update the existing src/App.tsx according to this new user request while preserving existing working features and decisions:
+        const userPrompt = params.followUpInstruction && params.existingAppCode
+          ? `Update the existing src/App.tsx according to this new user request while preserving existing working features and decisions:
 Follow-up Request: ${params.followUpInstruction}
 Validated Decisions: ${allRequirements.join('; ')}
 User Custom Notes: ${params.memory.customNotes || 'None'}
@@ -1684,7 +2338,7 @@ Deliberation Summary: ${params.deliberationSummary}
 
 Current src/App.tsx:
 ${params.existingAppCode}`
-        : `Build the complete interactive React 19 + TypeScript application (src/App.tsx):
+          : `Build the complete interactive React 19 + TypeScript application (src/App.tsx):
 Project: ${params.project.name}
 Description: ${params.project.description}
 Validated Scoping Decisions & Requirements: ${allRequirements.join('; ')}
@@ -1693,34 +2347,245 @@ Deliberation Decision: ${params.deliberationSummary}
 Architecture Spec:
 ${params.archDoc}`;
 
+        const res = await OmniRouter.complete({
+          systemPrompt,
+          userPrompt,
+          preferredChain: this.defaultPreferredChain(),
+          temperature: 0.25,
+        });
+
+        if (res.text && this.cleanCodeBlock(res.text).length > 100) {
+          files.set('src/App.tsx', this.cleanCodeBlock(res.text));
+          return files;
+        }
+      }
+
+      files.set(
+        'src/App.tsx',
+        this.buildDefaultReactCode({
+          ...params.project,
+          requirements: allRequirements,
+          followUpNote: params.followUpInstruction || params.memory.customNotes,
+        })
+      );
+      return files;
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. Multi-file deliverables: static HTML, Python, Node.js, document
+    // ---------------------------------------------------------------------
+    if (OmniRouter.hasAnyLiveProvider()) {
       const res = await OmniRouter.complete({
-        systemPrompt,
-        userPrompt,
-        preferredChain: [
-          ...(process.env.OMNIROUTE_BASE_URL?.trim()
-            ? [{ provider: 'omniroute' as const, model: 'qwen/qwen3.8-27b' }]
-            : []),
-          { provider: 'groq', model: process.env.GROQ_DEFAULT_MODEL || 'qwen/qwen3.8-27b' },
-          { provider: 'groq', model: 'openai/gpt-oss-120b' },
-          { provider: 'gemini', model: process.env.GEMINI_DEFAULT_MODEL || 'gemini-3.8-flash' },
-          { provider: 'gemini', model: 'gemini-3.5-flash-lite' },
-        ],
-        temperature: 0.25,
+        systemPrompt: this.buildDeliverableSystemPrompt(params.plan, params.skillsPrompt),
+        userPrompt: this.buildDeliverableUserPrompt({
+          plan: params.plan,
+          project: params.project,
+          allRequirements,
+          memory: params.memory,
+          archDoc: params.archDoc,
+          deliberationSummary: params.deliberationSummary,
+          followUpInstruction: params.followUpInstruction,
+          existingWorkspace: params.existingWorkspace,
+        }),
+        preferredChain: this.defaultPreferredChain(),
+        temperature: 0.3,
       });
 
-      if (res.text && this.cleanCodeBlock(res.text).length > 100) {
-        files.set('src/App.tsx', this.cleanCodeBlock(res.text));
-        return files;
+      const raw = res.text || '';
+      const parsed = parseFileBlocks(raw);
+
+      if (parsed.size > 0) {
+        for (const [path, content] of parsed.entries()) {
+          files.set(path, content);
+        }
+        // The primary deliverable must exist, otherwise we fall back below.
+        if (files.has(params.plan.entryFile)) {
+          this.ensureStaticAssets(params.plan, files);
+          return files;
+        }
+        files.clear();
+      }
+
+      // Models sometimes ignore the block format when one single file is expected.
+      const single = stripCodeFences(this.cleanCodeBlock(raw));
+      if (single.length > 60) {
+        if (params.plan.stack === 'static-html' && /<html[\s>]/i.test(single)) {
+          files.set('index.html', single.endsWith('\n') ? single : `${single}\n`);
+          this.ensureStaticAssets(params.plan, files);
+          return files;
+        }
+        if (params.plan.stack === 'python-script' && /(def |import |print\()/.test(single)) {
+          files.set('main.py', single.endsWith('\n') ? single : `${single}\n`);
+          return files;
+        }
+        if (params.plan.stack === 'node-script' && /(function|const |console\.)/.test(single)) {
+          files.set('index.js', single.endsWith('\n') ? single : `${single}\n`);
+          return files;
+        }
+        if (params.plan.stack === 'document' && single.length > 120) {
+          files.set('README.md', single.endsWith('\n') ? single : `${single}\n`);
+          return files;
+        }
       }
     }
 
-    const fallbackCode = this.buildDefaultReactCode({
-      ...params.project,
+    // Deterministic, offline-safe fallback that still honours the stack.
+    const deterministic = buildDeterministicDeliverables(params.plan.stack, {
+      name: params.project.name,
+      description: params.project.description,
       requirements: allRequirements,
       followUpNote: params.followUpInstruction || params.memory.customNotes,
+      plan: params.plan,
     });
-    files.set('src/App.tsx', fallbackCode);
+
+    for (const [path, content] of deterministic.entries()) {
+      files.set(path, content);
+    }
+
+    if (files.size === 0) {
+      files.set(
+        params.plan.entryFile,
+        `# ${params.project.name}\n\n${params.project.description}\n\n${allRequirements
+          .map((r) => `- ${r}`)
+          .join('\n')}\n`
+      );
+    }
+
     return files;
+  }
+
+  /**
+   * A static page that references `style.css` / `script.js` must actually ship them,
+   * otherwise the fast HTML validator (and the browser) reports broken resources.
+   */
+  private static ensureStaticAssets(plan: StackPlan, files: Map<string, string>): void {
+    if (plan.stack !== 'static-html') return;
+    const html = files.get('index.html') || '';
+    const needsCss = /href=["'][^"']*\.css["']/i.test(html) && !files.has('style.css');
+    const needsJs = /src=["'][^"']*\.js["']/i.test(html) && !files.has('script.js');
+    if (!needsCss && !needsJs) return;
+
+    const template = buildDeterministicDeliverables('static-html', {
+      name: 'AstraForge',
+      description: 'Complément de ressources statiques',
+      requirements: [],
+      plan,
+    });
+    if (needsCss && template.get('style.css')) files.set('style.css', template.get('style.css')!);
+    if (needsJs && template.get('script.js')) files.set('script.js', template.get('script.js')!);
+  }
+
+  /** Remove LLM artefacts (file markers, markdown fences) from a deliverable. */
+  private static sanitizeDeliverableContent(path: string, raw: string): string {
+    let content = stripCodeFences(raw || '')
+      .replace(/^<<<END_FILE>>>$/gm, '')
+      .trim();
+
+    if (/\.html?$/i.test(path)) {
+      if (!/<!DOCTYPE\s+html/i.test(content) && /<html[\s>]/i.test(content)) {
+        content = `<!DOCTYPE html>\n${content}`;
+      }
+      if (/<body[\s>]/i.test(content) && !/<\/body>/i.test(content)) {
+        content = `${content}\n</body>\n</html>`;
+      }
+    }
+
+    return content.endsWith('\n') ? content : `${content}\n`;
+  }
+
+  /**
+   * Generic self-repair: works for React, static HTML, Python, Node and documents.
+   */
+  private static async repairWorkspaceFiles(params: {
+    project: { name: string; description?: string; requirements: string[] };
+    plan: StackPlan;
+    files: Map<string, string>;
+    diagnostics: string[];
+    skillsPrompt: string;
+    memory: ProjectMemory;
+  }): Promise<Map<string, string>> {
+    const repaired = new Map<string, string>();
+
+    if (params.plan.stack === 'react-app') {
+      const current = params.files.get('src/App.tsx') || '';
+      const fixed = await this.repairAppCode({
+        project: params.project,
+        currentCode: current,
+        diagnostics: params.diagnostics,
+        skillsPrompt: params.skillsPrompt,
+        memory: params.memory,
+      });
+      repaired.set('src/App.tsx', fixed);
+      return repaired;
+    }
+
+    const deliverablePaths = [...params.files.keys()].filter((path) =>
+      /\.(html?|css|m?js|cjs|py|md|mdx|txt|json)$/i.test(path)
+    );
+
+    if (OmniRouter.hasAnyLiveProvider() && deliverablePaths.length > 0) {
+      const excerpt = deliverablePaths
+        .slice(0, 4)
+        .map((path) => `--- ${path} ---\n${(params.files.get(path) || '').slice(0, 2600)}`)
+        .join('\n\n');
+
+      const res = await OmniRouter.complete({
+        systemPrompt: this.buildDeliverableSystemPrompt(params.plan, params.skillsPrompt),
+        userPrompt: [
+          `Répare les fichiers suivants (stack ${params.plan.label}) : ils ont échoué la vérification.`,
+          `Diagnostics à corriger impérativement :\n${params.diagnostics.join('\n').slice(0, 3000)}`,
+          `Erreurs déjà résolues à ne pas réintroduire :\n${(params.memory.resolvedErrors || [])
+            .slice(-4)
+            .map((e) => `- ${e.issue}`)
+            .join('\n')}`,
+          `Retourne UNIQUEMENT les fichiers corrigés au format <<<FILE:chemin>>> … <<<END_FILE>>>.`,
+          excerpt,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        preferredChain: this.defaultPreferredChain(),
+        temperature: 0.15,
+      });
+
+      const parsed = parseFileBlocks(res.text || '');
+      for (const [path, content] of parsed.entries()) {
+        if (params.files.has(path) || path === params.plan.entryFile) {
+          repaired.set(path, this.sanitizeDeliverableContent(path, content));
+        }
+      }
+    }
+
+    if (repaired.size === 0) {
+      // Deterministic repair: sanitize what exists, regenerate the entrypoint if missing.
+      for (const path of deliverablePaths) {
+        repaired.set(
+          path,
+          this.sanitizeDeliverableContent(path, params.files.get(path) || '')
+        );
+      }
+
+      if (!params.files.has(params.plan.entryFile) || params.files.size === 0) {
+        const regenerated = buildDeterministicDeliverables(params.plan.stack, {
+          name: params.project.name,
+          description: params.project.description || '',
+          requirements: params.project.requirements,
+          plan: params.plan,
+        });
+        for (const [path, content] of regenerated.entries()) {
+          repaired.set(path, content);
+        }
+      }
+
+      if (params.plan.stack === 'static-html') {
+        const merged = new Map<string, string>([...params.files, ...repaired]);
+        this.ensureStaticAssets(params.plan, merged);
+        for (const [path, content] of merged.entries()) {
+          if (!repaired.has(path)) repaired.set(path, content);
+        }
+      }
+    }
+
+    return repaired;
   }
 
   private static async repairAppCode(params: {
@@ -1986,6 +2851,11 @@ export default function App() {
     );
   }
 
+  /**
+   * Auxiliary bundle, strictly stack-aware: only React gets the preview/package/README
+   * helper files. Static HTML, Python, Node and documents keep exactly the artefacts
+   * that were requested — no fabricate React tree.
+   */
   private static buildFileBundle(
     project: {
       id: string;
@@ -1994,8 +2864,14 @@ export default function App() {
       requirements: string[];
       type?: string;
     },
-    appCode: string
+    workspaceFiles: Map<string, string>,
+    plan: StackPlan
   ): Array<{ path: string; content: string }> {
+    if (plan.stack !== 'react-app') {
+      return [];
+    }
+
+    const appCode = workspaceFiles.get('src/App.tsx') || '';
     const projectType = (['web', 'saas', 'app'].includes(project.type || '')
       ? project.type
       : 'web') as ProjectType;
@@ -2011,7 +2887,7 @@ export default function App() {
         { path: 'src/App.tsx', content: appCode },
         {
           path: 'index.html',
-          content: templateAssets.previewHtml,
+          content: workspaceFiles.get('index.html') || templateAssets.previewHtml,
         },
         {
           path: 'package.json',
@@ -2036,10 +2912,6 @@ export default function App() {
           content: `# ${project.name}\n\n${project.description}\n\n## Exigences\n${project.requirements.map((r: string) => `- ${r}`).join('\n')}\n`,
         },
       ];
-    }
-
-    if (templateAssets?.files?.length) {
-      return templateAssets.files.map((f) => ({ path: f.path, content: f.content }));
     }
 
     return [];

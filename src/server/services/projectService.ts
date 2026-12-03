@@ -1,3 +1,4 @@
+import { detectStackPlan, isSkillStackCompatible } from '../../services/stackPlanner.ts';
 import { desc, eq, and, gt, ne, inArray } from 'drizzle-orm';
 import {
   db,
@@ -1390,6 +1391,7 @@ export class ProjectDatabaseService {
   ): Promise<Skill[]> {
     const allSkills = await this.listSkills();
     const lowerTask = taskText.toLowerCase();
+    const taskPlan = detectStackPlan({ name: taskText, description: taskText });
 
     return allSkills.filter((sk) => {
       if (!sk.enabled) return false;
@@ -1399,6 +1401,18 @@ export class ProjectDatabaseService {
       }
       // activationMode === 'auto': match capability overlap or keyword relevance
       if (manualSkillIds.includes(sk.id)) return true;
+
+      // Stack affinity guard: a React/TypeScript skill is never injected into a
+      // static HTML, Python, Node or documentation request (and vice-versa).
+      if (
+        !isSkillStackCompatible(
+          `${sk.name} ${sk.description} ${sk.instructions}`,
+          taskPlan.stack
+        )
+      ) {
+        return false;
+      }
+
       const capOverlap = sk.capabilities.some((c) => targetCapabilities.includes(c));
       if (capOverlap) return true;
       const words = `${sk.name} ${sk.description}`

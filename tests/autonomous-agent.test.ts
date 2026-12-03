@@ -4,6 +4,9 @@ import http from 'node:http';
 import { OmniRouter } from '../src/server/services/omniRouter.ts';
 import { ProjectDatabaseService } from '../src/server/services/projectService.ts';
 import { BuildOrchestrator } from '../src/server/services/orchestrator.ts';
+import { detectStackPlan } from '../src/services/stackPlanner.ts';
+import { buildWorkspacePreview } from '../src/services/previewBuilder.ts';
+import { DEFAULT_SKILLS } from '../src/services/store.ts';
 
 describe('Continuous Autonomous Agent, OmniRouter, ProjectMemory & Custom Skills', () => {
   it('1. OmniRouter automatically fails over on HTTP 429/503 and tracks token/latency metrics', async () => {
@@ -401,5 +404,106 @@ describe('Continuous Autonomous Agent, OmniRouter, ProjectMemory & Custom Skills
       memAfterAsk.timeline?.some((t) => t.id === askRes.agentItem.id),
       'Q&A reply is persisted in timeline across reloads'
     );
+  });
+
+  it('7. Stack-agnostic: « page HTML statique » génère index.html sans src/App.tsx ni ARCHITECTURE.md', async () => {
+    const projectId = `proj-static-html-${Date.now()}`;
+    await ProjectDatabaseService.upsertProject({
+      id: projectId,
+      name: 'Page HTML statique — Studio Lomé',
+      description:
+        'Crée une page HTML statique simple pour un studio de design, sans framework et sans React.',
+      requirements: ['Section hero avec CTA', 'Formulaire de contact validé'],
+      status: 'created',
+      type: 'web',
+    });
+
+    const run = await ProjectDatabaseService.createRun(projectId, false, false);
+    await BuildOrchestrator.runAutonomousAgentLoop(projectId, run.id, {});
+
+    const files = await ProjectDatabaseService.getFiles(projectId);
+
+    assert.ok(files.includes('index.html'), 'index.html doit être généré');
+    assert.ok(!files.includes('src/App.tsx'), 'aucun composant React src/App.tsx ne doit être créé');
+    assert.ok(!files.includes('ARCHITECTURE.md'), 'aucun ARCHITECTURE.md inutile ne doit être créé');
+    assert.ok(!files.includes('package.json'), 'aucun package.json/npm ne doit être créé');
+
+    const html = await ProjectDatabaseService.getFileContent(projectId, 'index.html');
+    assert.ok(html && html.includes('<html'), 'index.html contient un document HTML complet');
+    assert.ok(!/src=["'][^"']*\.tsx/i.test(html || ''), 'index.html ne référence aucun entrypoint TSX');
+
+    // The narration must be contextual (no hardcoded React mould)
+    const memory = await ProjectDatabaseService.getProjectMemory(projectId);
+    const intent = memory.timeline?.find(
+      (t) => t.kind === 'agent_narration' && t.phase === 'intent'
+    );
+    assert.ok(intent, 'narration d’intention persistée');
+    assert.ok(intent.text.includes('index.html'), 'la narration cite le livrable réel index.html');
+    assert.ok(
+      !/composants React\/TypeScript/i.test(intent.text),
+      'la narration ne doit plus utiliser le modèle React codé en dur'
+    );
+
+    const afterRun = await ProjectDatabaseService.getProjectWithLatestRun(projectId);
+    assert.equal(afterRun?.project.status, 'ready');
+
+    // Universal preview: the static page is rendered with style.css/script.js injected
+    const preview = buildWorkspacePreview(
+      [
+        {
+          path: 'index.html',
+          content:
+            '<!DOCTYPE html><html><head><link rel="stylesheet" href="style.css"></head><body><h1>Hi</h1><div id="app"></div><script src="script.js"></script></body></html>',
+        },
+        { path: 'style.css', content: ':root{--x:1}' },
+        { path: 'script.js', content: 'console.log(1);' },
+      ],
+      null
+    );
+    assert.equal(preview.mode, 'static-html');
+    assert.ok(preview.html?.includes(':root{--x:1}'), 'style.css est injecté dans l’aperçu');
+    assert.ok(preview.html?.includes('console.log(1);'), 'script.js est injecté dans l’aperçu');
+  });
+
+  it('8. Stack planner: HTML statique, Python, Node et document sont détectés librement; un skill React reste en mode Auto', () => {
+    assert.equal(detectStackPlan({ description: 'page HTML statique sans framework' }).stack, 'static-html');
+    assert.equal(detectStackPlan({ description: 'fichier html statique simple' }).stack, 'static-html');
+    assert.equal(
+      detectStackPlan({ description: 'script python qui analyse un fichier CSV' }).stack,
+      'python-script'
+    );
+    assert.equal(detectStackPlan({ description: 'script node.js en ligne de commande' }).stack, 'node-script');
+    assert.equal(
+      detectStackPlan({ description: 'rédige un prompt système pour un LLM' }).stack,
+      'document'
+    );
+    assert.equal(
+      detectStackPlan({ description: 'application React avec des composants TSX' }).stack,
+      'react-app'
+    );
+    // Continuity: an existing React project is not converted into a static page
+    assert.equal(
+      detectStackPlan({ description: 'ajoute un filtre', existingFiles: ['src/App.tsx', 'package.json'] })
+        .stack,
+      'react-app'
+    );
+
+    const staticPlan = detectStackPlan({ description: 'page HTML statique' });
+    assert.equal(staticPlan.requiresBuild, false);
+    assert.equal(staticPlan.verification.installCommand, null);
+    assert.equal(staticPlan.architectureDoc, false);
+
+    const reactPlan = detectStackPlan({ description: 'application React' });
+    assert.equal(reactPlan.requiresBuild, true);
+    assert.ok(reactPlan.verification.installCommand?.includes('npm install'));
+    assert.equal(reactPlan.architectureDoc, true);
+
+    const pythonPlan = detectStackPlan({ description: 'script python' });
+    assert.ok(pythonPlan.verification.checkCommand?.includes('py_compile'));
+
+    // Built-in skills must default to `Auto` so React never pollutes other stacks
+    for (const skill of DEFAULT_SKILLS) {
+      assert.equal(skill.activationMode, 'auto', `${skill.name} doit être en mode Auto`);
+    }
   });
 });
