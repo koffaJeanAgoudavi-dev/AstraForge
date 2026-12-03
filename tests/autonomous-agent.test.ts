@@ -213,4 +213,103 @@ describe('Continuous Autonomous Agent, OmniRouter, ProjectMemory & Custom Skills
       )
     );
   });
+
+  it('5. Session management: Rename, Archive/Restore, Permanent Delete & Bulk Cleanup', async () => {
+    const keepId = `proj-keep-${Date.now()}`;
+    const targetId = `proj-manage-${Date.now()}`;
+    const thirdId = `proj-third-${Date.now()}`;
+
+    await ProjectDatabaseService.upsertProject({
+      id: keepId,
+      name: 'Active Session To Keep',
+      description: 'Should remain active during cleanup',
+      requirements: [],
+      status: 'ready',
+      type: 'web',
+    });
+
+    await ProjectDatabaseService.upsertProject({
+      id: targetId,
+      name: 'Initial Draft Title',
+      description: 'Test session for rename, archive & delete',
+      requirements: ['Req 1'],
+      status: 'ready',
+      type: 'saas',
+    });
+    await ProjectDatabaseService.saveProjectFile(targetId, 'src/App.tsx', 'export default function App() { return null; }');
+    await ProjectDatabaseService.saveProjectMemory(targetId, {
+      validatedDecisions: ['Keep modular'],
+    });
+    await ProjectDatabaseService.addEvent({
+      projectId: targetId,
+      stage: 'ready',
+      status: 'completed',
+      type: 'log',
+      message: 'Session event',
+    });
+
+    await ProjectDatabaseService.upsertProject({
+      id: thirdId,
+      name: 'Third Test Build',
+      description: 'For bulk archive/delete',
+      requirements: [],
+      status: 'created',
+      type: 'app',
+    });
+
+    // Verify default archived === false in listProjects
+    const initialList = await ProjectDatabaseService.listProjects(50);
+    const foundInitial = initialList.find((p) => p.id === targetId);
+    assert.ok(foundInitial);
+    assert.equal(foundInitial.archived, false);
+
+    // 1. Rename + Archive via patchProject
+    const patched = await ProjectDatabaseService.patchProject(targetId, {
+      name: 'Renamed Production Dashboard',
+      archived: true,
+    });
+    assert.ok(patched);
+    assert.equal(patched.name, 'Renamed Production Dashboard');
+    assert.equal(patched.archived, true);
+
+    // Memory & files remain intact when archived
+    const archivedMem = await ProjectDatabaseService.getProjectMemory(targetId);
+    assert.deepEqual(archivedMem.validatedDecisions, ['Keep modular']);
+
+    // Restore (unarchive)
+    const restored = await ProjectDatabaseService.patchProject(targetId, {
+      archived: false,
+    });
+    assert.ok(restored);
+    assert.equal(restored.archived, false);
+
+    // 2. Permanent delete removes project, files, events, and ProjectMemory
+    const wasDeleted = await ProjectDatabaseService.deleteProject(targetId);
+    assert.equal(wasDeleted, true);
+    const afterDelete = await ProjectDatabaseService.getProjectWithLatestRun(targetId);
+    assert.equal(afterDelete, null);
+    const deletedFiles = await ProjectDatabaseService.getFiles(targetId);
+    assert.equal(deletedFiles.length, 0);
+    const deletedEvents = await ProjectDatabaseService.getEvents(targetId, 0);
+    assert.equal(deletedEvents.length, 0);
+    const resetMem = await ProjectDatabaseService.getProjectMemory(targetId);
+    assert.equal(resetMem.validatedDecisions.length, 0);
+
+    // 3. Bulk cleanup: archive_all keeping keepId active
+    const archiveAllRes = await ProjectDatabaseService.cleanupProjects('archive_all', keepId);
+    assert.ok(archiveAllRes.affectedIds.includes(thirdId));
+    assert.ok(!archiveAllRes.affectedIds.includes(keepId));
+
+    const afterBulkArchive = await ProjectDatabaseService.listProjects(50);
+    assert.equal(afterBulkArchive.find((p) => p.id === keepId)?.archived, false);
+    assert.equal(afterBulkArchive.find((p) => p.id === thirdId)?.archived, true);
+
+    // 4. Bulk cleanup: delete_archived removes archived sessions while keeping active ones
+    const delArchivedRes = await ProjectDatabaseService.cleanupProjects('delete_archived', keepId);
+    assert.ok(delArchivedRes.affectedIds.includes(thirdId));
+
+    const afterDelArchived = await ProjectDatabaseService.listProjects(50);
+    assert.ok(afterDelArchived.some((p) => p.id === keepId));
+    assert.ok(!afterDelArchived.some((p) => p.id === thirdId));
+  });
 });

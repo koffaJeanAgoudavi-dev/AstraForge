@@ -136,7 +136,7 @@ app.get('/api/projects', async (req, res) => {
 // Create / update project
 app.post('/api/projects', async (req, res) => {
   try {
-    const { id, name, description, requirements, status, type } = req.body;
+    const { id, name, description, requirements, status, type, archived } = req.body;
     if (!id || !name) {
       return res.status(400).json({ error: 'id and name are required' });
     }
@@ -148,6 +148,7 @@ app.post('/api/projects', async (req, res) => {
       requirements: requirements || [],
       status: status || 'created',
       type: type || 'web',
+      archived: archived !== undefined ? Boolean(archived) : undefined,
       userId: (req as AuthRequest).user?.dbUserId,
     });
 
@@ -155,6 +156,37 @@ app.post('/api/projects', async (req, res) => {
   } catch (err: any) {
     console.error('Failed to create project:', err);
     res.status(500).json({ error: err.message || 'Failed to create project' });
+  }
+});
+
+// Bulk session cleanup (archive_all | delete_all | delete_archived)
+app.post('/api/projects/cleanup', async (req, res) => {
+  try {
+    const { action, keepProjectId } = req.body;
+    const validActions = ['archive_all', 'delete_all', 'delete_archived'];
+    if (!validActions.includes(action)) {
+      return res.status(400).json({
+        error: "Invalid cleanup action. Expected 'archive_all', 'delete_all', or 'delete_archived'.",
+      });
+    }
+
+    const outcome = await ProjectDatabaseService.cleanupProjects(
+      action,
+      typeof keepProjectId === 'string' && keepProjectId.trim()
+        ? keepProjectId.trim()
+        : undefined
+    );
+
+    if (action === 'delete_all' || action === 'delete_archived') {
+      for (const removedId of outcome.affectedIds) {
+        wsClients.delete(removedId);
+      }
+    }
+
+    res.json(outcome);
+  } catch (err: any) {
+    console.error('Failed to cleanup projects:', err);
+    res.status(500).json({ error: err.message || 'Failed to cleanup projects' });
   }
 });
 
@@ -406,6 +438,51 @@ app.get('/api/projects/:projectId', async (req, res) => {
   } catch (err: any) {
     console.error('Failed to get project:', err);
     res.status(500).json({ error: err.message || 'Failed to retrieve project' });
+  }
+});
+
+// Partial update project: rename (`name`) and/or archive/restore (`archived`)
+app.patch('/api/projects/:projectId', async (req, res) => {
+  try {
+    const { projectId } = req.params;
+    const { name, archived } = req.body;
+
+    if (name === undefined && archived === undefined) {
+      return res.status(400).json({ error: 'Provide name and/or archived field to update' });
+    }
+    if (name !== undefined && !String(name).trim()) {
+      return res.status(400).json({ error: 'Project name cannot be empty' });
+    }
+
+    const updated = await ProjectDatabaseService.patchProject(projectId, {
+      ...(name !== undefined ? { name: String(name).trim() } : {}),
+      ...(archived !== undefined ? { archived: Boolean(archived) } : {}),
+    });
+
+    if (!updated) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+
+    res.json({ project: updated });
+  } catch (err: any) {
+    console.error('Failed to patch project:', err);
+    res.status(500).json({ error: err.message || 'Failed to update project' });
+  }
+});
+
+// Permanently delete project (along with files, runs, logs, testReports & ProjectMemory)
+app.delete('/api/projects/:projectId', async (req, res) => {
+  try {
+    const { projectId } = req.params;
+    const deleted = await ProjectDatabaseService.deleteProject(projectId);
+    wsClients.delete(projectId);
+    if (!deleted) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+    res.json({ deleted: true, id: projectId });
+  } catch (err: any) {
+    console.error('Failed to delete project:', err);
+    res.status(500).json({ error: err.message || 'Failed to delete project' });
   }
 });
 

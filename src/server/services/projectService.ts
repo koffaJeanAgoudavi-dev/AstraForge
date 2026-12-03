@@ -1,4 +1,4 @@
-import { desc, eq, and, gt } from 'drizzle-orm';
+import { desc, eq, and, gt, ne, inArray } from 'drizzle-orm';
 import {
   db,
   getMemoryStore,
@@ -15,6 +15,7 @@ import {
   skills,
 } from '../../db/schema.ts';
 import type {
+  CleanupProjectsAction,
   ProjectMemory,
   Skill,
   SkillActivationMode,
@@ -68,6 +69,7 @@ export class ProjectDatabaseService {
           requirements: safeParseJson<string[]>(p.requirements, []),
           status: p.status,
           type: p.type || 'web',
+          archived: Boolean(p.archived),
           created_at: p.createdAt?.toISOString() || new Date().toISOString(),
           updated_at: p.updatedAt?.toISOString() || new Date().toISOString(),
         }));
@@ -84,6 +86,7 @@ export class ProjectDatabaseService {
             requirements: safeParseJson<string[]>(p.requirements, []),
             status: p.status,
             type: p.type || 'web',
+            archived: Boolean(p.archived),
             created_at: p.createdAt.toISOString(),
             updated_at: p.updatedAt.toISOString(),
           }));
@@ -101,6 +104,7 @@ export class ProjectDatabaseService {
     requirements: string[];
     status?: string;
     type?: string;
+    archived?: boolean;
     userId?: number;
   }) {
     const requirementsJson = JSON.stringify(data.requirements || []);
@@ -118,6 +122,7 @@ export class ProjectDatabaseService {
           requirements: requirementsJson,
           status: data.status || existingMem.status,
           type: data.type || existingMem.type,
+          archived: data.archived !== undefined ? Boolean(data.archived) : Boolean(existingMem.archived),
           updatedAt: now,
         };
         store.projects.set(data.id, updated);
@@ -134,6 +139,7 @@ export class ProjectDatabaseService {
         requirements: requirementsJson,
         status: data.status || 'created',
         type: data.type || 'web',
+        archived: Boolean(data.archived ?? false),
         createdAt: now,
         updatedAt: now,
       };
@@ -162,6 +168,10 @@ export class ProjectDatabaseService {
               requirements: requirementsJson,
               status: data.status || existing[0].status,
               type: data.type || existing[0].type,
+              archived:
+                data.archived !== undefined
+                  ? Boolean(data.archived)
+                  : Boolean(existing[0].archived),
               updatedAt: now,
             })
             .where(eq(projects.id, data.id))
@@ -181,6 +191,7 @@ export class ProjectDatabaseService {
             requirements: requirementsJson,
             status: data.status || 'created',
             type: data.type || 'web',
+            archived: Boolean(data.archived ?? false),
             userId: data.userId || null,
           })
           .returning();
@@ -191,6 +202,229 @@ export class ProjectDatabaseService {
         };
       },
       mirrorProjectToMemory
+    );
+  }
+
+  /**
+   * Partial update of project (rename title and/or archive/restore)
+   */
+  static async patchProject(
+    projectId: string,
+    patch: { name?: string; archived?: boolean }
+  ) {
+    const now = new Date();
+
+    const applyMemPatch = () => {
+      const store = getMemoryStore();
+      const existing = store.projects.get(projectId);
+      if (!existing) return null;
+      const updated = {
+        ...existing,
+        ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+        ...(patch.archived !== undefined ? { archived: Boolean(patch.archived) } : {}),
+        updatedAt: now,
+      };
+      store.projects.set(projectId, updated);
+      return {
+        id: updated.id,
+        name: updated.name,
+        description: updated.description,
+        requirements: safeParseJson<string[]>(updated.requirements, []),
+        status: updated.status,
+        type: updated.type || 'web',
+        archived: Boolean(updated.archived),
+        created_at: updated.createdAt.toISOString(),
+        updated_at: updated.updatedAt.toISOString(),
+      };
+    };
+
+    return this.withFallback(
+      async (database) => {
+        applyMemPatch();
+        const existingRows = await database
+          .select()
+          .from(projects)
+          .where(eq(projects.id, projectId))
+          .limit(1);
+
+        if (existingRows.length === 0) {
+          return null;
+        }
+
+        const updatePayload: Record<string, any> = { updatedAt: now };
+        if (patch.name !== undefined) {
+          updatePayload.name = patch.name.trim();
+        }
+        if (patch.archived !== undefined) {
+          updatePayload.archived = Boolean(patch.archived);
+        }
+
+        const [updated] = await database
+          .update(projects)
+          .set(updatePayload)
+          .where(eq(projects.id, projectId))
+          .returning();
+
+        return {
+          id: updated.id,
+          name: updated.name,
+          description: updated.description,
+          requirements: safeParseJson<string[]>(updated.requirements, []),
+          status: updated.status,
+          type: updated.type || 'web',
+          archived: Boolean(updated.archived),
+          created_at: updated.createdAt?.toISOString() || now.toISOString(),
+          updated_at: updated.updatedAt?.toISOString() || now.toISOString(),
+        };
+      },
+      applyMemPatch
+    );
+  }
+
+  /**
+   * Permanently delete a project along with all its files, runs, events, test reports, and ProjectMemory
+   */
+  static async deleteProject(projectId: string): Promise<boolean> {
+    const deleteFromMemory = () => {
+      const store = getMemoryStore();
+      const existed = store.projects.delete(projectId);
+      store.projectMemories.delete(projectId);
+      store.projectFiles = store.projectFiles.filter((f) => f.projectId !== projectId);
+      store.events = store.events.filter((e) => e.projectId !== projectId);
+      store.testReports = store.testReports.filter((r) => r.projectId !== projectId);
+      for (const [runId, run] of store.runs.entries()) {
+        if (run.projectId === projectId) {
+          store.runs.delete(runId);
+        }
+      }
+      return existed;
+    };
+
+    return this.withFallback(
+      async (database) => {
+        const memDeleted = deleteFromMemory();
+        await database.delete(events).where(eq(events.projectId, projectId));
+        await database.delete(testReports).where(eq(testReports.projectId, projectId));
+        await database.delete(projectFiles).where(eq(projectFiles.projectId, projectId));
+        await database.delete(projectMemories).where(eq(projectMemories.projectId, projectId));
+        await database.delete(runs).where(eq(runs.projectId, projectId));
+        const deletedRows = await database
+          .delete(projects)
+          .where(eq(projects.id, projectId))
+          .returning();
+        return memDeleted || deletedRows.length > 0;
+      },
+      deleteFromMemory
+    );
+  }
+
+  /**
+   * Bulk cleanup of sessions: 'archive_all' | 'delete_all' | 'delete_archived'
+   * Optionally keeps `keepProjectId` untouched.
+   */
+  static async cleanupProjects(
+    action: CleanupProjectsAction,
+    keepProjectId?: string
+  ): Promise<{ action: CleanupProjectsAction; affectedCount: number; affectedIds: string[] }> {
+    const now = new Date();
+
+    const executeInMemory = () => {
+      const store = getMemoryStore();
+      const affectedIds: string[] = [];
+
+      for (const [id, proj] of Array.from(store.projects.entries())) {
+        if (keepProjectId && id === keepProjectId) continue;
+
+        if (action === 'archive_all') {
+          if (!proj.archived) {
+            store.projects.set(id, { ...proj, archived: true, updatedAt: now });
+            affectedIds.push(id);
+          }
+        } else if (action === 'delete_all') {
+          affectedIds.push(id);
+        } else if (action === 'delete_archived') {
+          if (proj.archived) {
+            affectedIds.push(id);
+          }
+        }
+      }
+
+      if (action === 'delete_all' || action === 'delete_archived') {
+        const toDelete = new Set(affectedIds);
+        for (const id of toDelete) {
+          store.projects.delete(id);
+          store.projectMemories.delete(id);
+        }
+        if (toDelete.size > 0) {
+          store.projectFiles = store.projectFiles.filter((f) => !toDelete.has(f.projectId));
+          store.events = store.events.filter((e) => !toDelete.has(e.projectId));
+          store.testReports = store.testReports.filter((r) => !toDelete.has(r.projectId));
+          for (const [runId, run] of store.runs.entries()) {
+            if (toDelete.has(run.projectId)) {
+              store.runs.delete(runId);
+            }
+          }
+        }
+      }
+
+      return { action, affectedCount: affectedIds.length, affectedIds };
+    };
+
+    return this.withFallback(
+      async (database) => {
+        executeInMemory();
+
+        if (action === 'archive_all') {
+          const whereCond = keepProjectId
+            ? and(eq(projects.archived, false), ne(projects.id, keepProjectId))
+            : eq(projects.archived, false);
+
+          const updatedRows = await database
+            .update(projects)
+            .set({ archived: true, updatedAt: now })
+            .where(whereCond)
+            .returning();
+
+          return {
+            action,
+            affectedCount: updatedRows.length,
+            affectedIds: updatedRows.map((r) => r.id),
+          };
+        }
+
+        // delete_all or delete_archived
+        const selectCond =
+          action === 'delete_archived'
+            ? keepProjectId
+              ? and(eq(projects.archived, true), ne(projects.id, keepProjectId))
+              : eq(projects.archived, true)
+            : keepProjectId
+            ? ne(projects.id, keepProjectId)
+            : undefined;
+
+        const targetRows = selectCond
+          ? await database.select({ id: projects.id }).from(projects).where(selectCond)
+          : await database.select({ id: projects.id }).from(projects);
+
+        const targetIds = targetRows.map((r) => r.id);
+        if (targetIds.length > 0) {
+          await database.delete(events).where(inArray(events.projectId, targetIds));
+          await database.delete(testReports).where(inArray(testReports.projectId, targetIds));
+          await database.delete(projectFiles).where(inArray(projectFiles.projectId, targetIds));
+          await database
+            .delete(projectMemories)
+            .where(inArray(projectMemories.projectId, targetIds));
+          await database.delete(runs).where(inArray(runs.projectId, targetIds));
+          await database.delete(projects).where(inArray(projects.id, targetIds));
+        }
+
+        return {
+          action,
+          affectedCount: targetIds.length,
+          affectedIds: targetIds,
+        };
+      },
+      executeInMemory
     );
   }
 
@@ -257,7 +491,9 @@ export class ProjectDatabaseService {
             requirements: safeParseJson<string[]>(proj.requirements, []),
             status: proj.status,
             type: proj.type || 'web',
+            archived: Boolean(proj.archived),
             created_at: proj.createdAt?.toISOString() || new Date().toISOString(),
+            updated_at: proj.updatedAt?.toISOString() || new Date().toISOString(),
           },
           latest_run: latestRun
             ? {
@@ -297,7 +533,9 @@ export class ProjectDatabaseService {
             requirements: safeParseJson<string[]>(proj.requirements, []),
             status: proj.status,
             type: proj.type || 'web',
+            archived: Boolean(proj.archived),
             created_at: proj.createdAt.toISOString(),
+            updated_at: proj.updatedAt.toISOString(),
           },
           latest_run: latestRun
             ? {

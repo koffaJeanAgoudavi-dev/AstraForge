@@ -3,6 +3,7 @@ import {
   ProjectType,
   ProjectStatus,
   ProjectSpec,
+  CleanupProjectsAction,
   AgentStageInfo,
   GeneratedFile,
   BuildLogEntry,
@@ -241,6 +242,7 @@ export const App: React.FC = () => {
               const byId = new Map<string, ProjectSpec>();
               for (const p of prev) byId.set(p.id, p);
               for (const bp of listRes.projects) {
+                const prevLocal = byId.get(bp.id);
                 byId.set(bp.id, {
                   id: bp.id,
                   name: bp.name,
@@ -250,6 +252,10 @@ export const App: React.FC = () => {
                   type: (['web', 'saas', 'app'].includes(bp.type || '')
                     ? bp.type
                     : 'web') as ProjectType,
+                  archived:
+                    bp.archived !== undefined
+                      ? Boolean(bp.archived)
+                      : Boolean(prevLocal?.archived),
                   createdAt: bp.created_at,
                   updatedAt: bp.updated_at || bp.created_at,
                 });
@@ -941,6 +947,7 @@ export const App: React.FC = () => {
   };
 
   const handleNewBuild = () => {
+    cancelFlagRef.current = true;
     unsubscribeEventsRef.current?.();
     unsubscribeEventsRef.current = null;
     setIsBuilding(false);
@@ -950,9 +957,130 @@ export const App: React.FC = () => {
     setPrompt('');
     setClarificationPlan(null);
     setProjectMemory(null);
+    setFiles([]);
+    setPreviewHtml(null);
+    setTestResult(null);
+    setReviewerFindings(null);
+    setLogs([]);
+    setStages(createInitialStages());
     setStatus('created');
     setCanResume(false);
     setViewMode('home');
+  };
+
+  // ---------------------------------------------------------------------------
+  // Session Management: Rename, Archive/Restore, Delete, Bulk Cleanup
+  // ---------------------------------------------------------------------------
+  const handleRenameProject = async (targetId: string, newName: string) => {
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+
+    const nowIso = new Date().toISOString();
+    setProjects((prev) => {
+      const next = prev.map((p) =>
+        p.id === targetId ? { ...p, name: trimmed, updatedAt: nowIso } : p
+      );
+      AppStateStorage.saveProjects(next);
+      return next;
+    });
+
+    if (activeProjectId === targetId) {
+      setProjectName(trimmed);
+    }
+
+    if (backendHealth.isAvailable) {
+      try {
+        await ProjectsApi.patchProject(targetId, { name: trimmed });
+      } catch {
+        // Optimistic local state already persisted
+      }
+    }
+  };
+
+  const handleToggleArchiveProject = async (targetId: string, archived: boolean) => {
+    const nowIso = new Date().toISOString();
+    setProjects((prev) => {
+      const next = prev.map((p) =>
+        p.id === targetId ? { ...p, archived, updatedAt: nowIso } : p
+      );
+      AppStateStorage.saveProjects(next);
+      return next;
+    });
+
+    // If the currently open workspace project is archived, switch cleanly to Nouveau Build
+    if (archived && activeProjectId === targetId) {
+      handleNewBuild();
+    }
+
+    if (backendHealth.isAvailable) {
+      try {
+        await ProjectsApi.patchProject(targetId, { archived });
+      } catch {
+        // Optimistic local state already persisted
+      }
+    }
+  };
+
+  const handleDeleteProject = async (targetId: string) => {
+    setProjects((prev) => {
+      const next = prev.filter((p) => p.id !== targetId);
+      AppStateStorage.saveProjects(next);
+      return next;
+    });
+
+    // If the deleted project was open in workspace, switch cleanly to Nouveau Build
+    if (activeProjectId === targetId) {
+      handleNewBuild();
+    }
+
+    if (backendHealth.isAvailable) {
+      try {
+        await ProjectsApi.deleteProject(targetId);
+      } catch {
+        // Already removed from localStorage
+      }
+    }
+  };
+
+  const handleCleanupProjects = async (action: CleanupProjectsAction) => {
+    const keepId = activeProjectId || undefined;
+    const nowIso = new Date().toISOString();
+
+    setProjects((prev) => {
+      let next: ProjectSpec[];
+      if (action === 'archive_all') {
+        next = prev.map((p) =>
+          keepId && p.id === keepId
+            ? p
+            : p.archived
+            ? p
+            : { ...p, archived: true, updatedAt: nowIso }
+        );
+      } else if (action === 'delete_archived') {
+        next = prev.filter((p) => !p.archived || (keepId && p.id === keepId));
+      } else {
+        // delete_all (preserving active workspace session if one is open)
+        next = keepId ? prev.filter((p) => p.id === keepId) : [];
+      }
+      AppStateStorage.saveProjects(next);
+      return next;
+    });
+
+    if (
+      activeProjectId &&
+      action === 'delete_archived' &&
+      projects.find((p) => p.id === activeProjectId)?.archived
+    ) {
+      handleNewBuild();
+    }
+
+    if (backendHealth.isAvailable) {
+      try {
+        await ProjectsApi.cleanupProjects(action, keepId);
+      } catch {
+        // Optimistic local state already persisted
+      }
+    }
   };
 
   const handleSelectProject = async (proj: ProjectSpec) => {
@@ -1085,6 +1213,10 @@ export const App: React.FC = () => {
         onSearchChange={setSearchQuery}
         onNewBuild={handleNewBuild}
         onSelectProject={handleSelectProject}
+        onRenameProject={handleRenameProject}
+        onToggleArchiveProject={handleToggleArchiveProject}
+        onDeleteProject={handleDeleteProject}
+        onCleanupProjects={handleCleanupProjects}
         skills={skills}
         onCreateSkill={() => {
           setEditingSkill(null);
