@@ -15,7 +15,9 @@ export const DEFAULT_SKILLS: Skill[] = [
       'Impose des composants modulaires typés strictement, des hooks mémoïsés et zéro dépendance non déclarée.',
     instructions:
       'Utilise exclusivement React 19 + TypeScript strict et lucide-react. Structure clairement les interfaces de domaine en haut du fichier, évite tout `any` implicite, et gère systématiquement les états vides et erreurs de saisie.',
-    activationMode: 'always',
+    // Modes `auto` by default: a React skill must never pollute a static HTML,
+    // Python or documentation request. It is resolved only when the task is React.
+    activationMode: 'auto',
     capabilities: ['Architecture', 'Code & Refactoring'],
     enabled: true,
     createdAt: '2026-12-01T00:00:00.000Z',
@@ -92,6 +94,25 @@ export const INITIAL_PROJECT: ProjectSpec = {
   createdAt: new Date().toISOString(),
 };
 
+/**
+ * Built-in skills used to be injected with `activationMode: 'always'`, which polluted
+ * every request (including plain HTML/Python ones). Historically persisted skills are
+ * migrated to `auto` so they are only mobilised when the task really matches.
+ */
+export const AUTO_MIGRATED_SKILL_IDS = new Set([
+  'skill-clean-react-arch',
+  'skill-editorial-dark-ui',
+  'skill-zero-ts-errors-e2b',
+]);
+
+export function normalizeSkills(skills: Skill[]): Skill[] {
+  return skills.map((skill) =>
+    skill.activationMode === 'always' && AUTO_MIGRATED_SKILL_IDS.has(skill.id)
+      ? { ...skill, activationMode: 'auto' as const }
+      : skill
+  );
+}
+
 export class AppStateStorage {
   static getProjects(): ProjectSpec[] {
     try {
@@ -139,7 +160,7 @@ export class AppStateStorage {
       if (data) {
         const parsed = JSON.parse(data);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
+          return normalizeSkills(parsed as Skill[]);
         }
       }
     } catch {

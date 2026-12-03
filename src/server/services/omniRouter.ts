@@ -1,3 +1,5 @@
+import { detectStackPlan } from '../../services/stackPlanner.ts';
+
 import { GoogleGenAI } from '@google/genai';
 
 export type OmniProviderKind = 'omniroute' | 'gemini' | 'groq' | 'openai';
@@ -494,13 +496,13 @@ export class OmniRouter {
     const [geminiRes, qwenRes] = await Promise.all([
       this.complete({
         systemPrompt: systemBase,
-        userPrompt: `Propose en 4 points concis l'architecture des états React, la structure UI et les garde-fous TypeScript pour :\nSujet : ${params.topic}\nContexte : ${params.context}`,
+        userPrompt: `Choisis librement la stack la plus adaptée à la demande (HTML/CSS/JS statique, application React, script Node.js, script Python, ou document Markdown) puis propose en 4 points concis l'arborescence des fichiers, l'architecture et les garde-fous de qualité attendus :\nSujet : ${params.topic}\nContexte : ${params.context}`,
         preferredChain: geminiChain,
         temperature: 0.2,
       }),
       this.complete({
         systemPrompt: systemBase,
-        userPrompt: `Propose en 4 points concrets la stratégie d'implémentation des composants TSX, des hooks et des interactions utilisateur pour :\nSujet : ${params.topic}\nContexte : ${params.context}`,
+        userPrompt: `Propose en 4 points concrets la stratégie d'implémentation des fichiers retenus (structure du HTML/CSS/JS natif, composants React, modules Python/Node ou plan de rédaction), sans imposer de framework :\nSujet : ${params.topic}\nContexte : ${params.context}`,
         preferredChain: qwenChain,
         temperature: 0.25,
       }),
@@ -512,7 +514,7 @@ export class OmniRouter {
     if (geminiRes.text && qwenRes.text) {
       const synthRes = await this.complete({
         systemPrompt: systemBase,
-        userPrompt: `Synthétise en une décision d'ingénierie unifiée (5 lignes max) ces deux propositions complémentaires :\n\n[Proposition Gemini - Architecture & Garde-fous]\n${geminiRes.text}\n\n[Proposition Qwen - Implémentation & Composants]\n${qwenRes.text}`,
+        userPrompt: `Synthétise en une décision d'ingénierie unifiée (5 lignes max) ces deux propositions complémentaires, en nommant explicitement la stack et les fichiers livrables retenus :\n\n[Proposition Gemini - Stack, Architecture & Garde-fous]\n${geminiRes.text}\n\n[Proposition Qwen - Implémentation & Fichiers]\n${qwenRes.text}`,
         temperature: 0.15,
       });
       if (synthRes.text) {
@@ -536,10 +538,17 @@ export class OmniRouter {
       };
     }
 
+    const plan = detectStackPlan({
+      name: params.topic,
+      description: `${params.topic}\n${params.context}`,
+    });
+
     return {
       geminiProposal: null,
       qwenProposal: null,
-      synthesizedDecision: `Décision autonome : Architecture modulaire React 19 + TypeScript strict, gestion d'état locale réactive (useState/useMemo), validation synchrone des formulaires et thème sombre mat (#181817 / #1e1e1d) aligné sur "${params.topic}".`,
+      synthesizedDecision: `Décision autonome : stack ${plan.label} retenue pour « ${params.topic} » — livrable principal \`${plan.entryFile}\`${
+        plan.expectedFiles.length > 1 ? ` avec ${plan.expectedFiles.slice(1).map((f) => `\`${f}\``).join(', ')}` : ''
+      }, ${plan.requiresBuild ? 'build vérifié en sandbox' : 'sans étape de build'} et direction artistique sombre mate (#181817 / #1e1e1d).`,
       metrics,
     };
   }
